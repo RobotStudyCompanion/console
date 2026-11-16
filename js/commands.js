@@ -96,6 +96,17 @@ const CONTROLS = {
     "prefs.onboarding": { apply: savePrefs },
 };
 
+// Sets the volume without touching mute (plain audio.volume unmutes). A daemon from before `unmute` existed
+// ignores the arg, so mute doesn't stick there; one that refuses it gets the plain command again.
+async function sendVolumeKeepMute(extra = {}) {
+    const args = Object.assign({ percent: S.sound.volume }, extra);
+    if (S.robot.noUnmuteArg) return send("audio.volume", args);
+    const ack = await send("audio.volume", Object.assign({ unmute: false }, args));
+    if (ack?.code !== "INVALID_ARGS") return ack;
+    S.robot.noUnmuteArg = true;
+    return send("audio.volume", args);
+}
+
 // ---- Saving, resets, presets ----
 // What the robot can keep through a restart is saved automatically, a moment after the last change
 let saveT = null;
@@ -103,7 +114,7 @@ function autosave() {
     clearTimeout(saveT);
     saveT = setTimeout(() => {
         if (!C.connected) return;
-        if (supports("audio.volume")) send("audio.volume", { percent: S.sound.volume, persist: true });
+        if (supports("audio.volume")) sendVolumeKeepMute({ persist: true });
         if (supports("audio.mixer.store")) send("audio.mixer.store");
     }, 1500);
 }
@@ -116,8 +127,8 @@ const APPLY = {
     led: sendLed,
     face: () => { if (S.face.mood) setMood(S.face.mood); },
     sound: () => {
-        send("audio.volume", { percent: S.sound.volume });
-        send("audio.mute", { muted: S.sound.muted });
+        // Mute after the volume, so a volume resent without `unmute` can't undo it
+        sendVolumeKeepMute().then(() => send("audio.mute", { muted: S.sound.muted }));
         autosave();
     },
     mic: (saved) => {

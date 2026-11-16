@@ -6,7 +6,7 @@
 // from the robot before; syncFromRobot() then fills in what the robot reports.
 function robotState(host = "", port = 8765) {
     return {
-        robot: { host, port, version: "", backend: "", simulated: false, verbs: new Set(), missing: [], status: false, powerAllowed: false, powerReason: "", powerFix: "" },
+        robot: { host, port, version: "", backend: "", simulated: false, verbs: new Set(), missing: [], status: false, powerAllowed: false, powerReason: "", powerFix: "", noUnmuteArg: false },
         flip: { left: 0, right: 0 },
         ring: clone(DEFAULTS.ring),
         led: clone(DEFAULTS.led),

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs the end-to-end checks: rsc-host's fake backend (from ../host) with a fake screen, this console on a
+# local server, and e2e.js in a headless browser. Exit code 0 when every check passes.
+#
+#   tests/e2e/run.sh                 # host from ../host, ports 8798 (robot) and 8124 (console)
+#   SHOTS=/some/dir tests/e2e/run.sh # also save screenshots there
+#
+# Settings (environment): HOST_DIR, PYTHON (needs the host's packages), ROBOT_PORT, CONSOLE_PORT, CHROME.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CONSOLE_DIR="$(cd "$HERE/../.." && pwd)"
+HOST_DIR="${HOST_DIR:-$(cd "$CONSOLE_DIR/../host" && pwd)}"
+ROBOT_PORT="${ROBOT_PORT:-8798}"
+CONSOLE_PORT="${CONSOLE_PORT:-8124}"
+if [ -z "${PYTHON:-}" ]; then
+    if [ -x "$HOME/reachy-env/bin/python" ]; then PYTHON="$HOME/reachy-env/bin/python"; else PYTHON=python3; fi
+fi
+
+for port in "$ROBOT_PORT" "$CONSOLE_PORT"; do
+    if ss -ltn | grep -q ":$port "; then echo "port $port is already in use" >&2; exit 2; fi
+done
+
+RUN="$(mktemp -d -t rsc-e2e.XXXXXX)"
+mkdir -p "$RUN/ctl" "$RUN/state"
+touch "$RUN/ctl/answer_vol"
+pids=()
+cleanup() {
+    # The fake backend ignores SIGTERM, so stop everything with SIGKILL
+    for pid in "${pids[@]}"; do kill -9 "$pid" 2>/dev/null || true; done
+    wait 2>/dev/null || true
+    if [ "${KEEP:-}" != 1 ]; then rm -rf -- "$RUN"; else echo "logs kept in $RUN"; fi
+}
+trap cleanup EXIT
+
+(cd "$HOST_DIR" && RSC_HOST_TOKEN=dev RSC_HOST_ADVERTISE=false RSC_HOST_BACKEND=fake RSC_HOST_PORT="$ROBOT_PORT" \
+    RSC_HOST_STATE_DIR="$RUN/state" PYTHONDONTWRITEBYTECODE=1 exec "$PYTHON" "$HERE/harness.py" "$HOST_DIR" "$RUN/ctl") > "$RUN/host.log" 2>&1 &
+pids+=($!)
+(cd "$CONSOLE_DIR" && exec python3 -c "
+import http.server as h, sys
+h.SimpleHTTPRequestHandler.end_headers = (lambda f: lambda s: (s.send_header('Cache-Control', 'no-store'), f(s)))(h.SimpleHTTPRequestHandler.end_headers)
+h.SimpleHTTPRequestHandler.log_message = lambda *a: None
+h.test(HandlerClass=h.SimpleHTTPRequestHandler, port=int(sys.argv[1]), bind='127.0.0.1')" "$CONSOLE_PORT") > "$RUN/http.log" 2>&1 &
+pids+=($!)
+
+for _ in $(seq 75); do
+    if ss -ltn | grep -q ":$ROBOT_PORT " && ss -ltn | grep -q ":$CONSOLE_PORT "; then break; fi
+    sleep 0.2
+done
+if ! ss -ltn | grep -q ":$ROBOT_PORT "; then echo "the fake robot didn't start:" >&2; tail -20 "$RUN/host.log" >&2; exit 2; fi
+
+# Puppeteer from the global npm install (nvm's, if there is one)
+[ -s "$HOME/.nvm/nvm.sh" ] && source "$HOME/.nvm/nvm.sh" >/dev/null
+[ -n "${SHOTS:-}" ] && mkdir -p "$SHOTS"
+NODE_PATH="$(npm root -g)" CONSOLE_URL="http://127.0.0.1:$CONSOLE_PORT/app.html" ROBOT_PORT="$ROBOT_PORT" CTL="$RUN/ctl" \
+    SHOTS="${SHOTS:-}" CHROME="${CHROME:-}" node "$HERE/e2e.js"

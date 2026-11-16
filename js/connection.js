@@ -30,7 +30,7 @@ function send(verb, args = {}, opts = {}) {
     const msg = { type: "cmd", id, verb, args };
     log("sent", verb + (Object.keys(args).length ? " " + JSON.stringify(args) : ""), msg);
     ws.send(JSON.stringify(msg));
-    return new Promise((resolve) => C.pending.set(id, { verb, resolve }));
+    return new Promise((resolve) => C.pending.set(id, { verb, resolve, ws }));
 }
 
 function onMessage(e, main) {
@@ -71,18 +71,29 @@ async function openStopSocket(host, port, token) {
         if (!C.connected) { ctl.close(); return; }
         C.ctl = ctl;
         ctl.onmessage = (e) => onMessage(e, false);
-        ctl.onclose = () => { if (C.ctl === ctl) C.ctl = null; };
+        ctl.onclose = () => {
+            if (C.ctl === ctl) C.ctl = null;
+            // A stop sent on this socket gets no ack now: answer it with null, or "Stopping" would spin for good
+            settlePending(ctl);
+        };
     } catch {
         log("info", "stop channel unavailable; stop commands share the main connection");
     }
 }
 
+// Resolves with null the commands still waiting for an ack: those sent on socket `ws`, or all of them
+function settlePending(ws) {
+    for (const [id, p] of C.pending) {
+        if (ws && p.ws !== ws) continue;
+        C.pending.delete(id);
+        p.resolve(null);
+    }
+}
 function onMainClose(e) {
     const note = C.expectClose || `Lost the connection to ${S.robot.host}${e.code ? ` (code ${e.code})` : ""}.`;
     log("info", `connection closed (code ${e.code}${e.reason ? ", " + e.reason : ""})`);
     C.connected = false;
-    for (const p of C.pending.values()) p.resolve(null);
-    C.pending.clear();
+    settlePending();
     for (const k of ["ctl", "ws"]) {
         const w = C[k];
         C[k] = null;

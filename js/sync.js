@@ -112,6 +112,11 @@ function volumeEvent(d) {
 const powerEvent = (action) => (d) => {
     if (d.pending) C.expectClose = powerNote(action);
     else if (d.scheduled === false) C.expectClose = "";
+    // It was scheduled, then the robot's system refused: the robot stays up and wakes its screen
+    if (d.failed) {
+        log("err", `the robot didn't ${action === "reboot" ? "restart" : "shut down"} after all${d.reason ? `: ${d.reason}` : ""}`);
+        revealLog();
+    }
 };
 const ON_EVENT = {
     "flipper.left.state": flipEvent("left"),
