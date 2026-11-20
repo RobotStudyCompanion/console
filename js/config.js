@@ -10,9 +10,10 @@ const K = {
     ui: "rsc.app.ui",
     log: "rsc.app.log",
     presets: "rsc.app.presets",
-    chats: "rsc.app.chats",
-    prefs: "rsc.app.prefs",
 };
+// Keys of earlier versions, removed at every start: chats and the chat settings live on the robot since step 3
+// (S3-45, S3-50). Nothing in them is moved: the browser's chats only ever held questions and error lines.
+const OLD_KEYS = ["rsc.app.chats", "rsc.app.prefs"];
 
 // Verbs at host 3337185 (host.md §2.4). Only a fallback for the custom command
 // list: once connected, the robot's own `status.verbs` is used.

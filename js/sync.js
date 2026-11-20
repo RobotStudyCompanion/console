@@ -7,6 +7,7 @@ async function syncFromRobot() {
     if (st?.ok) {
         S.robot.version = st.result?.version || "";
         S.robot.verbs = new Set(st.result?.verbs || []);
+        S.robot.startupCount = st.result?.startup_count ?? null;
     }
     const ps = await send("peripherals.status");
     if (ps?.ok && ps.result) applyPeripherals(ps.result);
@@ -26,8 +27,17 @@ async function syncFromRobot() {
         const d = await send("audio.devices");
         if (d?.ok) S.sound.device = deviceName(d.result);
     }
+    if (supports("settings.get")) {
+        const g = await send("settings.get");
+        if (g?.ok && g.result) applySettings(g.result);
+    }
+    if (supports("research.status")) {
+        const r = await send("research.status");
+        if (r?.ok && r.result) applyResearch(r.result);
+    }
     renderRobotInfo();
     refreshPanel();
+    await resyncChat();
 }
 function applyPeripherals(p) {
     S.robot.backend = p.backend || "";
@@ -89,11 +99,44 @@ function renderRobotInfo() {
     $("#setPort").textContent = String(r.port || "—");
     $("#setVersion").textContent = r.version ? `rsc-host ${r.version}` : "unknown";
     $("#setBackend").textContent = !r.backend ? "unknown" : r.simulated ? "Simulated (rsc-host's fake backend)" : "Real robot";
+    renderResearch();
     const chip = $("#tbReady");
     if (!r.status) { chip.className = "chip"; chip.textContent = "connecting"; chip.title = ""; }
     else if (r.simulated) { chip.className = "chip sim"; chip.textContent = "simulated"; chip.title = "rsc-host's fake backend: every command is answered, but no hardware moves"; }
     else if (r.missing.length) { chip.className = "chip warn"; chip.textContent = `no ${r.missing.join(", ")}`; chip.title = `Not available on this robot: ${r.missing.join(", ")}`; }
     else { chip.className = "chip ok"; chip.textContent = "ready"; chip.title = "Light ring, screen and saved settings all available"; }
+}
+
+// The robot's settings (settings.get, settings.changed). The prompt box follows the robot unless it holds
+// changes not saved yet. An empty system_prompt means the robot uses its default.
+function applySettings(d) {
+    const st = S.settings, shown = st.prompt || st.defaultPrompt, edited = st.known && st.draft !== shown;
+    if (typeof d.default_system_prompt === "string") st.defaultPrompt = d.default_system_prompt;
+    if (typeof d.system_prompt === "string") st.prompt = d.system_prompt;
+    if (typeof d.onboarding === "boolean") st.onboarding = d.onboarding;
+    if (!edited) st.draft = st.prompt || st.defaultPrompt;
+    st.known = true;
+    render();
+}
+// Research mode (research.status, research.changed) and its label in the top bar (L6, S3-52)
+function applyResearch(d) {
+    const r = S.research;
+    if (typeof d.measure === "boolean") r.measure = d.measure;
+    if (typeof d.waiting === "boolean") r.waiting = d.waiting;
+    if ("participant" in d) r.participant = d.participant || "";
+    if (typeof d.log_ok === "boolean") r.logOk = d.log_ok;
+    r.logError = d.log_error || "";
+    r.known = true;
+    renderResearch();
+}
+function renderResearch() {
+    const r = S.research, chip = $("#tbResearch");
+    chip.hidden = !(r.known && (r.measure || r.waiting));
+    const stopped = r.measure && !r.logOk;
+    chip.className = "chip research" + (stopped ? " err" : "");
+    chip.textContent = `Research · ${stopped ? "log stopped" : r.participant || "no participant"}`;
+    chip.title = stopped ? `Research mode is on, but the robot can't write its log${r.logError ? `: ${r.logError}` : ""}`
+        : `Research mode: ${[r.measure && "measuring", r.waiting && "waiting feedback on"].filter(Boolean).join(", ")}`;
 }
 
 // ---- Events from the robot ----
@@ -138,5 +181,14 @@ const ON_EVENT = {
     "cyd.state": applyScreen,
     "system.reboot": powerEvent("reboot"),
     "system.poweroff": powerEvent("poweroff"),
+    "settings.changed": applySettings,
+    "research.changed": applyResearch,
+    // The chat's events (js/chat.js)
+    "chat.turn": (d) => chatTurn(d),
+    "chat.delta": (d) => chatDelta(d),
+    "chat.done": (d) => chatDone(d),
+    "chat.updated": (d) => chatUpdated(d),
+    "chat.active": (d) => setActive(d.conversation_id ?? null),
+    "robot.state": (d) => robotStateEvent(d),
 };
 const applyEvent = (topic, d) => ON_EVENT[topic]?.(d);

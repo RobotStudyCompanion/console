@@ -5,6 +5,8 @@ usage: python harness.py HOST_DIR CTL_DIR   (env as for `python -m rsc_host`: RS
 CTL_DIR is how the test talks to it:
   inject        lines appended here reach the host as if the screen sent them
   written       every line the host writes to the screen, one per line
+  host.pid      this process, so the test can kill it to check reconnecting (run.sh starts it again). Both
+                files above carry on across restarts: lines injected before a restart aren't sent again
   answer_vol    if it exists, the screen answers `vol?` with `vol:   NN`, like firmware that can show host state
   power         "allow" (default), "refuse" (power status says no), or "fail" (the request is scheduled,
                 then the system refuses it after all). The machine's own power is never touched: the fake
@@ -19,7 +21,9 @@ host_dir, ctl = sys.argv[1], sys.argv[2]
 sys.path.insert(0, host_dir)
 os.makedirs(ctl, exist_ok=True)
 for name in ("inject", "written"):
-    open(os.path.join(ctl, name), "w").close()
+    open(os.path.join(ctl, name), "a").close()
+with open(os.path.join(ctl, "host.pid"), "w") as f:
+    f.write(str(os.getpid()))
 
 from rsc_host import power  # noqa: E402
 from rsc_host.hal import fake  # noqa: E402
@@ -94,7 +98,8 @@ power.FakePower.request = request
 
 # ---- Lines from the screen ----
 async def pump():
-    path, pos = os.path.join(ctl, "inject"), 0
+    path = os.path.join(ctl, "inject")
+    pos = os.path.getsize(path)
     while True:
         await asyncio.sleep(0.05)
         with open(path, "rb") as f:

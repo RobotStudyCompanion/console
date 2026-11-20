@@ -90,10 +90,11 @@ const CONTROLS = {
     "mic.boostL": mixerControl("boostL"),
     "mic.boostR": mixerControl("boostR"),
     "mic.capture": mixerControl("capture"),
-    // Settings page: kept in this browser
+    // Settings page. The theme is this browser's; the rest is saved on the robot, for every console (S3-50).
+    // The system prompt is sent only with Save (js/chat.js), because each save changes the robot for everyone.
     "ui.theme": { apply: () => { saveUI(); applyTheme(); } },
-    "prefs.systemPrompt": { apply: savePrefs },
-    "prefs.onboarding": { apply: savePrefs },
+    "settings.draft": { verb: "settings.set", off: () => !S.settings.known },
+    "settings.onboarding": { verb: "settings.set", off: () => !S.settings.known, apply: () => send("settings.set", { onboarding: S.settings.onboarding }) },
 };
 
 // Sets the volume without touching mute (plain audio.volume unmutes). A daemon from before `unmute` existed

@@ -1,37 +1,263 @@
-// RSC Console · The Chat page. sendToRobot() and listenOnRobot() are the swap points for the real backend.
+// RSC Console · The Chat page: the robot's own chats (step 3), and the chat settings and deletes on the Settings page.
 "use strict";
 
-// ---- Chat ----
-// sendToRobot() is the swap point for the real chat. It must be an async generator
-// that yields pieces of the answer as text. The robot has no chat yet (PLAN.md step 3),
-// so for now it fails, and the chat says so instead of making up an answer.
-async function* sendToRobot() {
-    throw new Error("The robot can't answer yet: chat isn't built into rsc-host.");
+// ---- How the chat works ----
+// The chats live on the robot. This console reads the list (chat.list) and the chat it shows (chat.get, paged), and
+// follows the robot's events: chat.turn (a question), chat.delta (the next piece of the answer, numbered from 0),
+// chat.done (the whole final answer, which replaces what was drawn), chat.updated (the list changed), chat.active
+// (the robot's current chat) and robot.state. Nothing about the chats is kept in the browser. The contract is
+// ../plans/step-3-chat.md §1.
+// Which chat is shown (Kevin, 18 Nov): after connecting, the robot's current chat, or a blank new chat if it has
+// none (so after a new participant code nobody sees the previous participant's chat). A console that shows the
+// robot's current chat or a blank chat follows the robot to the chat that gets the next question; one where
+// someone opened another chat stays there. Nothing a console opens moves the robot's current chat (D5).
+// A missed event (a seq or delta index that skips), connecting, and every 10 s while an answer runs, the console
+// reads everything again (resyncChat, S3-44).
+
+const CHAT_PAGE = 50; // messages per chat.get (S3-10's default)
+const hasChat = () => supports("chat.send");
+const isUser = (m) => m.role === "user";
+// A blank chat or the robot's current one follows the robot; one opened by hand stays
+const following = () => S.chat.openId === null || S.chat.openId === S.chat.activeId;
+const answering = () => S.chat.state !== "idle";
+const chatTitle = (t) => (t.length > 40 ? t.slice(0, 40) + "…" : t);
+// The chat list's times may be seconds or milliseconds since 1970, or ISO text
+function toMs(v) {
+    if (typeof v === "number") return v < 1e12 ? v * 1000 : v;
+    const n = Date.parse(v);
+    return Number.isNaN(n) ? 0 : n;
 }
-// listenOnRobot() is the swap point for voice: the robot listens with its own
-// microphone and returns the words it heard. Needs speech-to-text on rsc-host.
-const VOICE_LINES = ["Can you quiz me on what I studied today?", "Explain spaced repetition again, but shorter", "Make a study plan for 90 minutes"];
-let voiceN = 0;
-function listenOnRobot({ signal, onFinish }) {
-    return new Promise((resolve, reject) => {
-        const done = () => { clearTimeout(t); resolve(VOICE_LINES[voiceN++ % VOICE_LINES.length]); };
-        const t = setTimeout(done, 2600);
-        onFinish(done);
-        signal.addEventListener("abort", () => { clearTimeout(t); reject(new DOMException("aborted", "AbortError")); }, { once: true });
-    });
+// What an answer that didn't end normally says, by chat.done's reason (S3-20)
+const REASONS = {
+    stopped_by_user: "Stopped.",
+    deleted: "Stopped: the chat was deleted.",
+    restart: "Stopped: the robot restarted or shut down.",
+    llm_unavailable: "The robot's language model isn't answering. Check that Ollama is running on the robot.",
+    model_missing: "The robot's language model isn't installed.",
+    storage_full: "The robot's storage is full, so it can't save the answer.",
+    timeout: "The answer took too long and was stopped.",
+    error: "Something went wrong on the robot. Its own log has the details.",
+};
+const reasonText = (outcome, reason) => REASONS[reason] || (outcome === "stopped" ? "Stopped." : "The robot couldn't answer.");
+
+// ---- The answer being written ----
+// base is the text the robot had saved when this console last read the chat, up to piece baseNext; pieces holds
+// every chat.delta since, by index. The text shown is base plus the pieces that follow it without a gap.
+const newTurn = (turnId, conversationId) => ({ turn_id: turnId, conversation_id: conversationId || null, base: "", baseNext: 0, pieces: new Map() });
+function turnEnd(t) {
+    let i = t.baseNext;
+    while (t.pieces.has(i)) i++;
+    return i;
+}
+function turnText(t) {
+    let s = t.base;
+    for (let i = t.baseNext; t.pieces.has(i); i++) s += t.pieces.get(i);
+    return s;
+}
+// A piece after a gap means one was missed: read the chat again. Only for the chat on screen, and not while it's
+// being read anyway.
+function checkGap() {
+    const c = S.chat, t = c.turn;
+    if (!t || t.conversation_id !== c.openId || c.loading) return;
+    if (Math.max(-1, ...t.pieces.keys()) >= turnEnd(t)) askResync("a piece of the answer was missed");
 }
 
-// Conversations live in this browser. Attachments are kept by name and size only.
-let CHATS = store.get(K.chats, []);
-if (!Array.isArray(CHATS)) CHATS = [];
-const newChatObj = () => ({ id: "k" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: "New chat", at: Date.now(), msgs: [{ role: "intro" }] });
-if (!CHATS.length) CHATS.push(newChatObj());
-let chatId = CHATS[0].id, chatStream = null, chatVoice = null, chatFiles = [];
-const curChat = () => CHATS.find((c) => c.id === chatId) || CHATS[0];
-const saveChats = () => store.set(K.chats, CHATS.slice(0, 50));
+// ---- Events ----
+function chatTurn(d) {
+    const c = S.chat, follow = following();
+    c.turn = newTurn(d.turn_id, d.conversation_id);
+    c.stopping = false;
+    let item = c.list.find((x) => x.id === d.conversation_id);
+    if (item) c.list = [item, ...c.list.filter((x) => x !== item)];
+    else c.list.unshift(item = { id: d.conversation_id, title: d.title || chatTitle(d.text || ""), messages: 0 });
+    item.last_at = Date.now();
+    // A turn makes its chat the robot's current one (D5); chat.active says so too
+    c.activeId = d.conversation_id;
+    if (follow && c.openId !== d.conversation_id) showChat(d.conversation_id);
+    if (c.openId === d.conversation_id && !c.msgs.some((m) => isUser(m) && m.turn_id === d.turn_id)) {
+        c.msgs.push({ turn_id: d.turn_id, role: "user", text: d.text || "", source: d.source, local: true });
+    }
+    chatChanged();
+}
+function chatDelta(d) {
+    const c = S.chat, t = c.turn;
+    if (!t || t.turn_id !== d.turn_id) {
+        if (!c.done.has(d.turn_id)) askResync("an answer this console didn't know about");
+        return;
+    }
+    if (typeof d.index !== "number" || d.index < t.baseNext) return;
+    t.pieces.set(d.index, d.text || "");
+    checkGap();
+    if (t.conversation_id === c.openId) chatChanged();
+}
+function chatDone(d) {
+    const c = S.chat;
+    c.done.set(d.turn_id, d);
+    if (c.done.size > 20) c.done.delete(c.done.keys().next().value);
+    if (c.turn?.turn_id === d.turn_id) c.turn = null;
+    c.stopping = false;
+    if (c.openId === d.conversation_id) applyDone(c.msgs, d);
+    chatChanged();
+}
+// The final answer replaces what was drawn: the row is updated, or added if this console never had it
+function applyDone(msgs, d) {
+    const fields = { text: d.text || "", status: d.outcome, reason: d.reason || "", truncated: !!d.truncated };
+    const row = msgs.find((m) => !isUser(m) && m.turn_id === d.turn_id);
+    if (row) Object.assign(row, fields);
+    else msgs.push(Object.assign({ turn_id: d.turn_id, role: "assistant", local: true }, fields));
+}
+function chatUpdated(d) {
+    const c = S.chat;
+    if (d.deleted) {
+        const gone = d.conversation_id ? [d.conversation_id] : c.list.map((x) => x.id);
+        c.list = c.list.filter((x) => !gone.includes(x.id));
+        if (gone.includes(c.openId) || (!d.conversation_id && c.openId)) showChat(null);
+    }
+    refreshList();
+    chatChanged();
+}
+// The robot's current chat moved (chat.active). A tab that follows goes with it; a tab that was offline when it
+// moved (activeId undefined after a reconnect) just notes it.
+function setActive(id) {
+    const c = S.chat, follow = c.activeId !== undefined && id !== c.activeId && following();
+    c.activeId = id;
+    if (follow && c.openId !== id) showChat(id);
+    chatChanged();
+}
+function robotStateEvent(d) {
+    const c = S.chat;
+    c.state = d.state || "idle";
+    if (!answering()) c.stopping = false;
+    chatChanged();
+}
+function onEventGap() {
+    if (!hasChat()) return;
+    log("info", "missed some events from the robot; reading the chat again");
+    resyncChat();
+}
+function askResync(why) {
+    log("info", `${why}; reading the chat again`);
+    resyncChat();
+}
+
+// ---- Reading the robot's chats ----
+// Moves this console to chat id (null: a blank new chat) without reading it
+function moveTo(id) {
+    const c = S.chat;
+    Object.assign(c, { openId: id, msgs: [], more: false, error: "", loading: false, paging: false });
+}
+function showChat(id) {
+    moveTo(id);
+    if (id) loadOpen();
+    chatChanged();
+}
+function applyStatus(r) {
+    const c = S.chat;
+    c.available = r.available !== false;
+    c.reason = r.reason || "";
+    c.state = r.state || "idle";
+    if (r.turn_id && !c.done.has(r.turn_id)) {
+        if (c.turn?.turn_id !== r.turn_id) c.turn = newTurn(r.turn_id, r.conversation_id);
+    } else if (!answering()) c.turn = null;
+    if (!answering()) c.stopping = false;
+    if ("active_id" in r) applyActive(r.active_id ?? null);
+}
+function applyList(r) {
+    const c = S.chat;
+    c.list = Array.isArray(r.chats) ? r.chats : [];
+    if ("active_id" in r) applyActive(r.active_id ?? null);
+}
+// The robot's current chat, read rather than announced: follow it only if it moved, without reading the chat twice.
+// So a blank chat ("+") stays blank on a re-read, and after connecting the robot's chat opens (activeId starts null).
+function applyActive(id) {
+    const c = S.chat, follow = c.activeId !== undefined && id !== c.activeId && following();
+    c.activeId = id;
+    if (follow && c.openId !== id) moveTo(id);
+}
+let resyncing = null, resyncAgain = false;
+async function resyncChat(opts = {}) {
+    if (!C.connected || !hasChat()) { chatChanged(); return; }
+    if (resyncing) { resyncAgain = true; return resyncing; }
+    const c = S.chat;
+    resyncing = (async () => {
+        const st = await send("chat.status", {}, opts);
+        if (S.chat !== c) return;
+        if (st?.ok && st.result) applyStatus(st.result);
+        const ls = await send("chat.list", {}, opts);
+        if (S.chat !== c) return;
+        if (ls?.ok && ls.result) applyList(ls.result);
+        c.known = true;
+        if (c.openId) await loadOpen(opts);
+        chatChanged();
+    })();
+    try { await resyncing; } finally { resyncing = null; }
+    if (resyncAgain) { resyncAgain = false; await resyncChat(opts); }
+}
+// Every 10 s while an answer runs: covers a lost chat.done (S3-44)
+setInterval(() => {
+    if (C.connected && S.chat.known && (answering() || S.chat.turn)) resyncChat({ quiet: true });
+}, 10000);
+let listing = false;
+async function refreshList() {
+    if (listing) return;
+    listing = true;
+    const c = S.chat, a = await send("chat.list", {}, { quiet: true });
+    listing = false;
+    if (S.chat !== c || !a?.ok || !a.result) return;
+    applyList(a.result);
+    chatChanged();
+}
+// Reads the newest messages of the chat on screen. Rows this console added from events and the robot's reply
+// didn't have yet are kept; answers that ended while it was read are applied again.
+async function loadOpen(opts = {}) {
+    const c = S.chat, id = c.openId;
+    if (!id) return;
+    c.loading = true;
+    const a = await send("chat.get", { id, limit: CHAT_PAGE }, opts);
+    if (S.chat !== c || c.openId !== id) return;
+    c.loading = false;
+    if (!a) return;
+    if (!a.ok) {
+        // An unknown chat: deleted while this console wasn't looking (but not the one being answered in)
+        if (a.code === "INVALID_ARGS" && c.turn?.conversation_id !== id) { c.list = c.list.filter((x) => x.id !== id); showChat(null); }
+        return;
+    }
+    const r = a.result || {}, rows = (r.messages || []).slice().sort((x, y) => x.id - y.id);
+    const has = (m) => rows.some((x) => x.turn_id === m.turn_id && isUser(x) === isUser(m));
+    c.msgs = rows.concat(c.msgs.filter((m) => m.local && !has(m)));
+    c.more = !!r.more;
+    for (const d of c.done.values()) if (d.conversation_id === id) applyDone(c.msgs, d);
+    const st = r.streaming;
+    if (st && st.turn_id && !c.done.has(st.turn_id)) {
+        if (c.turn?.turn_id !== st.turn_id) c.turn = newTurn(st.turn_id, id);
+        const row = rows.find((m) => !isUser(m) && m.turn_id === st.turn_id);
+        Object.assign(c.turn, { conversation_id: id, base: row?.text || "", baseNext: st.next_index || 0 });
+    }
+    checkGap();
+    chatChanged();
+}
+// Older messages, when the chat is scrolled to the top
+async function loadOlder() {
+    const c = S.chat, id = c.openId;
+    if (!id || !c.more || c.paging || c.loading) return;
+    const ids = c.msgs.map((m) => m.id).filter((n) => typeof n === "number");
+    if (!ids.length) return;
+    c.paging = true;
+    const a = await send("chat.get", { id, before: Math.min(...ids), limit: CHAT_PAGE });
+    if (S.chat !== c || c.openId !== id) return;
+    c.paging = false;
+    if (!a?.ok || !a.result) return;
+    const rows = (a.result.messages || []).filter((m) => !c.msgs.some((x) => x.id === m.id)).sort((x, y) => x.id - y.id);
+    c.msgs = rows.concat(c.msgs);
+    c.more = !!a.result.more;
+    renderChat({ keepPlace: true });
+}
+
+// ---- Drawing ----
 const fmtSize = (b) => b < 1024 ? `${b} B` : b < 1048576 ? `${Math.round(b / 1024)} KB` : `${(b / 1048576).toFixed(1)} MB`;
 const fileChip = (f, i) => `<span class="file-chip"><svg class="ic"><use href="#i-file"/></svg><span class="fn">${esc(f.name)}</span><small>${fmtSize(f.size)}</small>${i == null ? "" : `<button type="button" class="icon-btn sm" data-act="unattach:${i}" aria-label="Remove ${esc(f.name)}"><svg class="ic"><use href="#i-x"/></svg></button>`}</span>`;
 const via = (icon, text) => `<span class="via"><svg class="ic"><use href="#${icon}"/></svg>${text}</span>`;
+const DOTS = '<span class="dots" aria-label="Thinking"><i></i><i></i><i></i></span>';
 
 function md(t) {
     const inline = (s) => s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
@@ -44,134 +270,158 @@ function md(t) {
     }
     return html + (list ? `</${list}>` : "");
 }
-function msgHTML(m) {
-    if (m.role === "intro") {
-        return `<div class="msg ai"><p><strong>Chat isn't connected to the robot yet.</strong> Messages are saved only in this browser, and nothing is sent to the robot.</p></div>`;
+// An answer: live while it's being written, then its final text with a note when it ended early or was shortened
+function replyHTML(m, live) {
+    const t = S.chat.turn;
+    if (live) {
+        const text = turnText(t);
+        // The cursor goes at the end of the last paragraph, not on a line of its own
+        const body = text ? md(text).replace(/(<\/(?:p|li)>(?:<\/[ou]l>)?)$/, (end) => '<span class="cursor"></span>' + end) : DOTS;
+        return `<div class="msg ai" data-turn="${esc(t.turn_id)}" data-live="1">${body}</div>`;
     }
-    if (m.role === "user") {
-        return `<div class="msg user">${m.voice ? via("i-mic", "Spoken") : ""}${m.files?.length ? `<div class="att">${m.files.map((f) => fileChip(f)).join("")}</div>` : ""}${m.text ? `<p>${esc(m.text).replace(/\n/g, "<br>")}</p>` : ""}</div>`;
-    }
-    return `<div class="msg ai">${m.spoken ? via("i-speaker", "Read aloud by the robot") : ""}${md(m.text)}${m.error ? `<p class="form-err">${esc(m.error)}</p>` : ""}</div>`;
+    const ended = m.status === "failed" || m.status === "stopped";
+    const note = ended ? `<p class="${m.status === "failed" ? "form-err" : "msg-note"}">${esc(reasonText(m.status, m.reason))}</p>`
+        : m.truncated ? '<p class="msg-note" title="The answer reached its length limit, so its unfinished last sentence was left out">Shortened</p>' : "";
+    return `<div class="msg ai" data-turn="${esc(m.turn_id || "")}" data-status="${esc(m.status || "")}">${m.source === "voice" ? via("i-speaker", "Read aloud by the robot") : ""}${md(m.text || "")}${note}</div>`;
 }
+function msgHTML(m) {
+    if (isUser(m)) return `<div class="msg user" data-turn="${esc(m.turn_id || "")}">${m.source === "voice" ? via("i-mic", "Spoken") : ""}<p>${esc(m.text || "").replace(/\n/g, "<br>")}</p></div>`;
+    const t = S.chat.turn;
+    return replyHTML(m, !!t && m.turn_id === t.turn_id);
+}
+function messagesHTML() {
+    const c = S.chat;
+    if (C.connected && S.robot.verbs.size && !hasChat()) return `<div class="chat-empty"><p><strong>This robot's software has no chat yet.</strong></p><p>Its rsc-host needs the chat from step 3.</p></div>`;
+    if (c.known && !c.available) return `<div class="chat-empty"><p><strong>Chat isn't available on this robot.</strong></p>${c.reason ? `<p>${esc(c.reason)}</p>` : ""}</div>`;
+    if (!c.openId) return `<div class="chat-empty"><p>Ask the robot something. The chat is saved on the robot, and every console connected to it sees it.</p></div>`;
+    let html = c.more ? `<p class="chat-more">${c.paging ? "Loading earlier messages…" : "Scroll up for earlier messages"}</p>` : "";
+    html += c.msgs.map(msgHTML).join("");
+    // The answer being written in this chat, before this console has a row for it
+    const t = c.turn;
+    if (t && t.conversation_id === c.openId && !c.msgs.some((m) => !isUser(m) && m.turn_id === t.turn_id)) html += replyHTML(null, true);
+    if (!c.msgs.length && !t && c.loading) html += `<div class="msg ai">${DOTS}</div>`;
+    return html;
+}
+// Grouped by day in the robot's own order (newest first, by message, not by clock: CH13)
 function chatGroup(at) {
     const day = (d) => new Date(d).setHours(0, 0, 0, 0);
     const days = Math.round((day(Date.now()) - day(at)) / 86400000);
     return days <= 0 ? "Today" : days === 1 ? "Yesterday" : days < 7 ? "Previous 7 days" : "Older";
 }
 function chatListHTML() {
-    const sorted = [...CHATS].sort((a, b) => b.at - a.at);
-    return ["Today", "Yesterday", "Previous 7 days", "Older"].map((g) => {
-        const cs = sorted.filter((c) => chatGroup(c.at) === g);
-        return cs.length ? `<p class="side-label">${g}</p>` + cs.map((c) => `<button type="button" class="chat-item" data-act="openChat:${c.id}"${c.id === chatId ? ' aria-current="page"' : ""} title="${esc(c.title)}">${esc(c.title)}</button>`).join("") : "";
-    }).join("");
+    const c = S.chat;
+    let html = "", group = "";
+    for (const x of c.list) {
+        const g = chatGroup(toMs(x.last_at ?? x.created_at));
+        if (g !== group) { html += `<p class="side-label">${g}</p>`; group = g; }
+        const title = x.title || "Chat", robots = x.id === c.activeId;
+        html += `<div class="chat-row"><button type="button" class="chat-item" data-act="openChat:${esc(x.id)}"${x.id === c.openId ? ' aria-current="page"' : ""} title="${esc(title)}"><span class="ct">${esc(title)}</span>${robots ? '<span class="robot-mark" title="The robot\'s current chat">Robot\'s chat</span>' : ""}</button>` +
+            `<button type="button" class="icon-btn sm chat-del" data-act="deleteChat:${esc(x.id)}" aria-label="Delete ${esc(title)}" title="Delete this chat"><svg class="ic"><use href="#i-trash"/></svg></button></div>`;
+    }
+    return html;
 }
 function renderChatLists() {
     const html = chatListHTML();
-    $("#chatSideList").innerHTML = html;
-    $("#menuChatList").innerHTML = html;
+    for (const s of ["#chatSideList", "#menuChatList"]) {
+        const el = $(s);
+        if (el._html !== html) { el._html = html; el.innerHTML = html; }
+    }
 }
-function renderChat() {
-    const c = curChat();
-    chatId = c.id;
-    $("#chatTitle").textContent = c.title;
-    $("#chatMsgs").innerHTML = c.msgs.filter((m) => m.role !== "ai" || m.text || m.error).map(msgHTML).join("");
+// Redraws the open chat. It stays scrolled to the bottom if it was there; keepPlace keeps what you were reading
+// when older messages are added above.
+function renderChat(opts = {}) {
     renderChatLists();
-    renderFiles();
-    scrollChat();
-    syncComposer();
+    renderComposer();
+    if (S.view !== "chat") return;
+    const c = S.chat, sc = $("#chatScroll"), box = $("#chatMsgs");
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60, fromBottom = sc.scrollHeight - sc.scrollTop;
+    $("#chatTitle").textContent = c.openId ? c.list.find((x) => x.id === c.openId)?.title || "Chat" : "New chat";
+    const html = messagesHTML();
+    if (box._html !== html) { box._html = html; box.innerHTML = html; }
+    if (opts.keepPlace) sc.scrollTop = sc.scrollHeight - fromBottom;
+    else if (atBottom || opts.bottom) sc.scrollTop = sc.scrollHeight;
+    render();
 }
-const scrollChat = () => { const s = $("#chatScroll"); s.scrollTop = s.scrollHeight; };
+const chatChanged = () => renderChat();
+$("#chatScroll").addEventListener("scroll", () => { if ($("#chatScroll").scrollTop < 40) loadOlder(); });
+
+// ---- The composer ----
+// Send and Stop follow the robot, not this console's own request: while the robot answers, every console shows Stop
+// and can stop it, and nobody can send (C1, C4, S3-49). The mic and attach buttons stay hidden until the robot has
+// their verbs: chat.listen comes with voice in step 6; files come in step 4, which names their verb (S3-46).
+const ATTACH_VERB = null;
+let chatVoice = null, chatFiles = [];
+function renderComposer() {
+    const c = S.chat, b = $("#chatSend"), ta = $("#chatInput"), listening = !!chatVoice;
+    const can = C.connected && hasChat() && c.available, busy = answering();
+    b.innerHTML = busy ? `<svg class="ic"><use href="#i-stop"/></svg><span>${c.stopping ? "Stopping" : "Stop"}</span>` : '<svg class="ic"><use href="#i-send"/></svg><span>Send</span>';
+    b.classList.toggle("primary", !busy);
+    b.disabled = !can || listening || (busy ? !supports("chat.stop") || c.stopping : c.sending);
+    b.title = busy ? "Stop the robot's answer" : "";
+    ta.disabled = !can || busy;
+    ta.placeholder = C.connected && S.robot.verbs.size && !hasChat() ? "This robot's software has no chat yet"
+        : c.known && !c.available ? "Chat isn't available on this robot" : busy ? "The robot is answering" : "Ask your study companion…";
+    ta.hidden = listening;
+    $("#chatErr").textContent = c.error;
+    $("#chatErr").hidden = !c.error;
+    $("#listening").hidden = !listening;
+    const mic = $("#micBtn");
+    mic.hidden = !S.robot.verbs.has("chat.listen");
+    mic.classList.toggle("rec", listening);
+    mic.disabled = !can || busy;
+    mic.setAttribute("aria-pressed", String(listening));
+    const label = listening ? "Stop listening and send" : "Talk to the robot";
+    mic.setAttribute("aria-label", label);
+    mic.title = label;
+    $('[data-act="attach"]').hidden = !(ATTACH_VERB && S.robot.verbs.has(ATTACH_VERB));
+}
 function renderFiles() {
     const fbox = $("#fileChips");
     fbox.hidden = chatFiles.length === 0;
     fbox.innerHTML = chatFiles.map((f, i) => fileChip(f, i)).join("");
 }
-function syncComposer() {
-    const b = $("#chatSend"), listening = !!chatVoice;
-    b.innerHTML = chatStream ? '<svg class="ic"><use href="#i-stop"/></svg><span>Stop</span>' : '<svg class="ic"><use href="#i-send"/></svg><span>Send</span>';
-    b.classList.toggle("primary", !chatStream);
-    b.disabled = listening;
-    $("#chatInput").hidden = listening;
-    $("#listening").hidden = !listening;
-    const mic = $("#micBtn");
-    mic.classList.toggle("rec", listening);
-    mic.disabled = !!chatStream;
-    mic.setAttribute("aria-pressed", String(listening));
-    const label = listening ? "Stop listening and send" : "Talk to the robot";
-    mic.setAttribute("aria-label", label);
-    mic.title = label;
-    $('[data-act="attach"]').disabled = listening;
-}
-async function sendChat(raw, opts = {}) {
-    const text = raw.trim(), files = chatFiles;
-    if ((!text && !files.length) || chatStream) return;
-    chatFiles = [];
-    const c = curChat();
-    const history = c.msgs.filter((m) => m.role === "user" || (m.role === "ai" && m.text)).map((m) => ({ role: m.role, text: m.text }));
-    c.msgs.push({ role: "user", text, files, voice: !!opts.voice });
-    c.at = Date.now();
-    if (c.title === "New chat") { const t = text || files[0].name; c.title = t.length > 42 ? t.slice(0, 40) + "…" : t; }
-    log("info", `chat: "${text}"${files.length ? ` with ${files.length} file${files.length > 1 ? "s" : ""}` : ""}`);
-    const m = { role: "ai", text: "", spoken: !!opts.voice };
-    c.msgs.push(m);
-    renderChat();
-    const el = document.createElement("div");
-    el.className = "msg ai";
-    el.innerHTML = '<span class="dots" aria-label="Thinking"><i></i><i></i><i></i></span>';
-    $("#chatMsgs").appendChild(el);
-    scrollChat();
-    const ctrl = new AbortController();
-    chatStream = ctrl;
-    syncComposer();
-    try {
-        for await (const piece of sendToRobot(text, { files, history, signal: ctrl.signal })) {
-            m.text += piece;
-            if (chatId === c.id) {
-                el.innerHTML = (m.spoken ? via("i-speaker", "Read aloud by the robot") : "") + md(m.text) + '<span class="cursor"></span>';
-                scrollChat();
-            }
-        }
-    } catch (exc) {
-        if (exc.name !== "AbortError") { log("err", `chat: ${exc.message}`); m.error = exc.message; }
-    } finally {
-        if (chatStream === ctrl) chatStream = null;
-        if (!m.text && !m.error) c.msgs.pop();
-        saveChats();
-        if (S.view === "chat") renderChat();
+// The question shows when the robot's chat.turn arrives, in every console including this one (S3-48). If the
+// robot refuses it, the text stays in the box.
+async function sendChat() {
+    const c = S.chat, ta = $("#chatInput"), text = ta.value.trim();
+    if (!text || answering() || c.sending) return;
+    c.sending = true;
+    c.error = "";
+    renderComposer();
+    const args = { text };
+    if (c.openId) args.conversation_id = c.openId;
+    const a = await send("chat.send", args);
+    if (S.chat !== c) return;
+    c.sending = false;
+    if (a?.ok) {
+        if (ta.value.trim() === text) { ta.value = ""; ta.style.height = "auto"; }
+        // "+" then send: the new chat is this console's, even if its chat.turn hasn't arrived yet
+        const id = a.result?.conversation_id;
+        if (!c.openId && id) moveTo(id);
+    } else {
+        c.error = !a ? "Not sent: the connection to the robot closed."
+            : a.code === "PERIPHERAL_BUSY" ? "Not sent: the robot is answering."
+            : `Not sent: ${a.message || a.code}`;
     }
+    chatChanged();
 }
-function stopStream() { if (chatStream) chatStream.abort(); }
-async function startVoice() {
-    if (chatStream || chatVoice) return;
-    const ctrl = new AbortController();
-    chatVoice = { ctrl, finish: null };
-    syncComposer();
-    log("info", "chat: listening (stand-in: rsc-host has no speech-to-text yet)");
-    try {
-        const heard = await listenOnRobot({ signal: ctrl.signal, onFinish: (f) => { if (chatVoice) chatVoice.finish = f; } });
-        chatVoice = null;
-        syncComposer();
-        if (heard) sendChat(heard, { voice: true });
-    } catch {
-        chatVoice = null;
-        syncComposer();
-    }
-}
-function endVoice(cancel) {
-    if (!chatVoice) return;
-    if (cancel) chatVoice.ctrl.abort();
-    else chatVoice.finish?.();
+function stopAnswer() {
+    const c = S.chat;
+    c.stopping = true;
+    renderComposer();
+    send("chat.stop", c.turn ? { turn_id: c.turn.turn_id } : {}, { urgent: true }).then((a) => {
+        if (S.chat !== c) return;
+        // Not stopped (it had already ended, or the connection closed): Stop is free again; robot.state settles it
+        if (!a?.ok || a.result?.stopped === false) { c.stopping = false; renderComposer(); }
+    });
 }
 $("#composer").addEventListener("submit", (e) => {
     e.preventDefault();
-    if (chatStream) { stopStream(); return; }
-    const ta = $("#chatInput");
-    sendChat(ta.value);
-    ta.value = "";
-    ta.style.height = "auto";
+    if (answering()) stopAnswer();
+    else sendChat();
 });
 $("#chatInput").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!answering()) $("#composer").requestSubmit(); }
 });
 $("#chatInput").addEventListener("input", (e) => { const t = e.target; t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 140) + "px"; });
 $("#fileInput").addEventListener("change", (e) => {
@@ -180,32 +430,102 @@ $("#fileInput").addEventListener("change", (e) => {
     renderFiles();
     $("#chatInput").focus();
 });
-onDisconnect.push(() => endVoice(true));
 
-function openChat(id) {
-    stopStream();
-    endVoice(true);
-    chatId = id;
-    closeMenu();
-    renderChat();
+// ---- Voice (step 6) ----
+// listenOnRobot() is the swap point for voice: the robot listens with its own microphone. Until rsc-host has
+// chat.listen it fails, and the mic button is hidden anyway.
+function listenOnRobot() {
+    return Promise.reject(new Error("The robot can't listen yet: speech-to-text isn't built into rsc-host."));
 }
-function newChat() {
-    stopStream();
-    endVoice(true);
-    // Reuse an empty chat instead of piling up blank ones
-    const blank = CHATS.find((c) => c.msgs.every((m) => m.role === "intro"));
-    const c = blank || newChatObj();
-    if (!blank) CHATS.unshift(c);
-    c.at = Date.now();
-    chatId = c.id;
-    saveChats();
-    closeMenu();
-    renderChat();
-    $("#chatInput").focus();
+async function startVoice() {
+    if (answering() || chatVoice) return;
+    const ctrl = new AbortController();
+    chatVoice = { ctrl, finish: null };
+    renderComposer();
+    try {
+        const heard = await listenOnRobot({ signal: ctrl.signal, onFinish: (f) => { if (chatVoice) chatVoice.finish = f; } });
+        chatVoice = null;
+        if (heard) { $("#chatInput").value = heard; sendChat(); }
+    } catch (exc) {
+        chatVoice = null;
+        if (exc.name !== "AbortError") log("err", `chat: ${exc.message}`);
+    }
+    renderComposer();
 }
+function endVoice(cancel) {
+    if (!chatVoice) return;
+    if (cancel) chatVoice.ctrl.abort();
+    else chatVoice.finish?.();
+}
+onDisconnect.push(() => { endVoice(true); renderComposer(); });
+
+// ---- Asking before deleting ----
+let confirmRun = null;
+function askFirst({ title, body, go, run }) {
+    $("#confirmH").textContent = title;
+    $("#confirmBody").textContent = body;
+    $("#confirmGo").textContent = go;
+    confirmRun = run;
+    openModal("#confirmBg", '[data-act="closeConfirm"]');
+}
+
+// ---- Chat settings (Settings page, S3-50) ----
+// The prompt shown when the robot uses its default is the default itself; saving the default text saves "",
+// which means "use the default", so a later change to the default still applies.
+const shownPrompt = () => S.settings.prompt || S.settings.defaultPrompt;
+const promptIsDefault = () => !S.settings.prompt || S.settings.prompt === S.settings.defaultPrompt;
+function promptError(msg) {
+    $("#promptErr").textContent = msg;
+    $("#promptErr").hidden = !msg;
+}
+async function savePrompt(el) {
+    const st = S.settings, text = st.draft.trim() === st.defaultPrompt.trim() ? "" : st.draft;
+    promptError("");
+    const a = await send("settings.set", { system_prompt: text });
+    if (a?.ok) { if (a.result) applySettings(a.result); flash(el, "Saved"); }
+    else promptError(a ? `Not saved: ${a.message || a.code}` : "Not saved: the connection to the robot closed.");
+    render();
+}
+async function resetPrompt(el) {
+    const st = S.settings;
+    promptError("");
+    if (!promptIsDefault()) {
+        const a = await send("settings.set", { system_prompt: "" });
+        if (!a?.ok) { promptError(a ? `Not reset: ${a.message || a.code}` : "Not reset: the connection to the robot closed."); return; }
+        if (a.result) applySettings(a.result);
+    }
+    st.draft = st.defaultPrompt;
+    flash(el, "Default");
+    render();
+}
+
 Object.assign(ACTIONS, {
-    openChat: { run: openChat },
-    newChat: { run: newChat },
+    openChat: { run: (id) => { endVoice(true); closeMenu(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
+    // "+" stays in this console until the first question makes the chat on the robot (C8, S3-06)
+    newChat: { verb: "chat.send", run: () => { endVoice(true); closeMenu(); showChat(null); $("#chatInput").focus(); } },
+    deleteChat: {
+        verb: "chat.delete",
+        run: (id) => {
+            const title = S.chat.list.find((x) => x.id === id)?.title || "this chat";
+            askFirst({
+                title: "Delete this chat?", go: "Delete chat",
+                body: `"${title}" is deleted from the robot, for every console. If the robot is answering in it, the answer stops. This can't be undone.`,
+                run: () => send("chat.delete", { id }).then((a) => { if (a?.ok) chatUpdated({ conversation_id: id, deleted: true }); }),
+            });
+        },
+    },
+    deleteAllChats: {
+        verb: "chat.delete_all",
+        run: () => askFirst({
+            title: "Delete all chats on the robot?", go: "Delete all chats",
+            body: "Every chat saved on the robot is deleted, for every console, and an answer being written stops. This can't be undone.",
+            run: () => send("chat.delete_all", { confirm: true }).then((a) => { if (a?.ok) chatUpdated({ deleted: true }); }),
+        }),
+    },
+    confirmGo: { run: () => { $("#confirmBg").hidden = true; const f = confirmRun; confirmRun = null; f?.(); } },
+    closeConfirm: { run: () => { $("#confirmBg").hidden = true; confirmRun = null; } },
+    savePrompt: { verb: "settings.set", off: () => !S.settings.known || S.settings.draft === shownPrompt(), run: (arg, el) => savePrompt(el) },
+    resetPrompt: { verb: "settings.set", off: () => !S.settings.known || (promptIsDefault() && S.settings.draft === S.settings.defaultPrompt), run: (arg, el) => resetPrompt(el) },
     attach: { run: () => $("#fileInput").click() },
     unattach: { run: (arg) => { chatFiles.splice(Number(arg), 1); renderFiles(); } },
     voice: { run: () => (chatVoice ? endVoice(false) : startVoice()) },

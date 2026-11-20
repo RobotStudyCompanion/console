@@ -102,6 +102,8 @@ async function scan(el) {
 }
 
 // ---- Connecting ----
+// The robot this console is connected to, kept in memory only so a lost connection can be reopened
+let login = null;
 async function connectTo(host, port, token, button) {
     const label = button ? button.innerHTML : "";
     if (button) { button.disabled = true; button.textContent = "Connecting…"; }
@@ -119,6 +121,7 @@ async function connectTo(host, port, token, button) {
         return;
     }
     rememberRobot(host, port, token);
+    login = { host, port, token };
     Object.assign(S, robotState(host, port));
     renderRobotInfo();
     go("console");
@@ -127,12 +130,62 @@ async function connectTo(host, port, token, button) {
 }
 // Back to this page when the connection closes, saying why
 function leave(note) {
+    login = null;
     go("connect");
     renderRecent();
     $("#connectNote").textContent = note;
     $("#connectNote").hidden = !note;
 }
-onDisconnect.push(leave);
+
+// ---- Reconnecting (C7, S3-43) ----
+// A connection lost without being closed on purpose is tried again 1, 2, 4, 8 and 15 s apart (30 s in all), with a
+// "Reconnecting…" bar over the page. Disconnect, a restart and a shutdown still go straight to this page.
+const RETRY_S = [1, 2, 4, 8, 15];
+let retryT = null;
+function reconnect(note) {
+    C.reconnecting = true;
+    showReconnecting(true);
+    log("info", `reconnecting to ${login.host}…`);
+    const t0 = performance.now();
+    let tries = 0;
+    const next = () => {
+        if (tries >= RETRY_S.length) { log("err", `couldn't reconnect to ${login.host}`); stopReconnecting(note); return; }
+        const due = RETRY_S.slice(0, ++tries).reduce((a, b) => a + b, 0) * 1000;
+        retryT = setTimeout(attempt, Math.max(0, t0 + due - performance.now()));
+    };
+    const attempt = async () => {
+        retryT = null;
+        const { host, port, token } = login;
+        // A short wait for each try, so a robot that doesn't answer at all still gives up after about 30 s
+        try { await openRobot(host, port, token, 3000); }
+        catch { if (C.reconnecting) next(); return; }
+        if (!C.reconnecting) { C.expectClose = note; C.ws.close(); return; }
+        C.reconnecting = false;
+        showReconnecting(false);
+        log("info", `reconnected to ${host}`);
+        // Fresh state, as for any connection, but the chat that was open stays open (C7: re-read it). What the
+        // robot's current chat did meanwhile isn't followed: activeId undefined means "not known yet".
+        const { openId } = S.chat;
+        Object.assign(S, robotState(host, port));
+        Object.assign(S.chat, { openId, activeId: undefined });
+        renderRobotInfo();
+        openStopSocket(host, port, token);
+        await syncFromRobot();
+    };
+    next();
+}
+function stopReconnecting(note) {
+    clearTimeout(retryT);
+    retryT = null;
+    C.reconnecting = false;
+    showReconnecting(false);
+    leave(note);
+}
+function showReconnecting(on) {
+    $("#reconnectBar").hidden = !on;
+    $(".workspace").inert = on;
+}
+onDisconnect.push((note, intended) => (intended || !login ? leave(note) : reconnect(note)));
 
 Object.assign(ACTIONS, {
     connect: {

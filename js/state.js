@@ -6,7 +6,7 @@
 // from the robot before; syncFromRobot() then fills in what the robot reports.
 function robotState(host = "", port = 8765) {
     return {
-        robot: { host, port, version: "", backend: "", simulated: false, verbs: new Set(), missing: [], status: false, powerAllowed: false, powerReason: "", powerFix: "", noUnmuteArg: false },
+        robot: { host, port, version: "", backend: "", simulated: false, verbs: new Set(), missing: [], status: false, powerAllowed: false, powerReason: "", powerFix: "", noUnmuteArg: false, startupCount: null },
         flip: { left: 0, right: 0 },
         ring: clone(DEFAULTS.ring),
         led: clone(DEFAULTS.led),
@@ -18,16 +18,28 @@ function robotState(host = "", port = 8765) {
         // The mixer values are shown until the robot's own are read
         mic: Object.assign(clone(DEFAULTS.mic), { boostL: 2, boostR: 2, capture: 28, missing: new Set() }),
         cal: { side: "left", holding: false, us: 1500, stored: { left: null, right: null } },
+        chat: chatState(),
+        // The robot's settings (settings.get). draft is the system prompt as typed here, saved only with Save.
+        settings: { known: false, prompt: "", defaultPrompt: "", draft: "", onboarding: true },
+        research: { known: false, measure: false, waiting: false, participant: "", logOk: true, logError: "" },
     };
 }
-// The rest is this browser's own: the page, the layout, and the chat and onboarding settings (only in this
-// browser until the robot has chat, step 3, and onboarding, step 8)
+// The robot's chats as this console knows them (js/chat.js). openId is the chat shown, null for a new blank chat
+// ("+"); state is the robot's (robot.state); turn is the answer being written, if this console knows it.
+function chatState() {
+    return {
+        known: false, available: true, reason: "", list: [], activeId: null,
+        openId: null, msgs: [], more: false, loading: false,
+        state: "idle", turn: null, done: new Map(), error: "", sending: false, stopping: false, paging: false,
+    };
+}
+// The rest is this browser's own: the page and the layout
 const S = Object.assign({
     view: "connect",
     ui: Object.assign({ sel: "movement", theme: "auto", adv: {}, speed: "medium", dz: {} }, store.get(K.ui, {})),
     dock: Object.assign({ state: "open", w: 380, h: 240, filter: "all" }, store.get(K.log, {})),
-    prefs: Object.assign({ systemPrompt: "", onboarding: true }, store.get(K.prefs, {})),
 }, robotState());
+OLD_KEYS.forEach((k) => store.del(k));
 if (!S.ui.adv || typeof S.ui.adv !== "object") S.ui.adv = {};
 // Dead zone per flipper, in percent of full speed: below it the servo doesn't turn (left span 100 µs → 25 % is 25 µs)
 S.ui.dz = Object.assign({ left: 25, right: 25 }, S.ui.dz);
@@ -40,7 +52,6 @@ let logBodyOpen = false, logExpanded = false;
 const getPath = (k) => k.split(".").reduce((o, p) => o[p], S);
 const setPath = (k, v) => { const ps = k.split("."); const last = ps.pop(); ps.reduce((o, p) => o[p], S)[last] = v; };
 const saveUI = () => store.set(K.ui, S.ui);
-const savePrefs = () => store.set(K.prefs, S.prefs);
 
 // Flipper sliders cover only the range where the servo actually turns: 1 % on the slider is just past the dead zone.
 // The robot reports raw speeds; anything inside the dead zone shows as stopped, because the flipper is.
