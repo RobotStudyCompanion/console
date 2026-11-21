@@ -9,6 +9,7 @@ const fs = require("fs");
 const path = require("path");
 
 const { CONSOLE_URL, ROBOT_PORT, CTL, SHOTS, CHROME } = process.env;
+const { execFileSync } = require("child_process");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const J = JSON.stringify;
 
@@ -18,6 +19,8 @@ const inject = (...lines) => fs.appendFileSync(path.join(CTL, "inject"), lines.j
 const setPower = (mode) => fs.writeFileSync(path.join(CTL, "power"), mode);
 // The fake Ollama (../host/tests/fake_ollama.py) reads this on every request
 const setOllama = (settings) => fs.writeFileSync(path.join(CTL, "ollama.json"), JSON.stringify(settings));
+// Every question the robot sent the fake Ollama, oldest first (tests/e2e/ollama.py writes them)
+const ollamaRequests = () => fs.readFileSync(path.join(CTL, "ollama_requests.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 // Kills the fake robot's host; run.sh starts it again at once, or after `downMs` (ctl/hold)
 async function restartHost(downMs) {
     const hold = path.join(CTL, "hold");
@@ -43,11 +46,25 @@ function check(name, ok, detail = "") {
 // Records every command the page sends, before the console's own code loads
 const hook = () => {
     window.__sent = [];
-    const orig = WebSocket.prototype.send;
+    // Every connection the page opens, by address (step 4: the file connections)
+    window.__sockets = [];
+    const WS = window.WebSocket;
+    window.WebSocket = class extends WS { constructor(url, protocols) { super(url, protocols); window.__sockets.push(String(url)); } };
+    const orig = WS.prototype.send;
     WebSocket.prototype.send = function (d) {
         try { const m = JSON.parse(d); window.__sent.push({ verb: m.verb, args: m.args || {} }); } catch {}
         return orig.call(this, d);
     };
+    // Files the page saves (js/files.js saveBlob), kept here instead: their name, bytes (base64) and size
+    window.__saved = [];
+    addEventListener("DOMContentLoaded", () => {
+        window.saveBlob = (blob, name) => blob.arrayBuffer().then((buf) => {
+            const b = new Uint8Array(buf);
+            let s = "";
+            for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768));
+            window.__saved.push({ name, size: b.length, b64: btoa(s) });
+        });
+    });
 };
 // What a tab shows
 const view = () => {
@@ -373,7 +390,8 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await sleep(300);
     let ca = await cv(A), cb = await cv(B);
     check("chat: a robot without chats opens a blank new chat in every tab", ca.openId === null && cb.openId === null && ca.title === "New chat" && ca.empty !== "", J({ ca, cb }));
-    check("chat: the mic and attach buttons are hidden", await A.evaluate(() => document.querySelector("#micBtn").hidden && document.querySelector('[data-act="attach"]').hidden));
+    check("chat: the mic button is hidden; the attach button shows (the robot has chat.file.delete, step 4)",
+        await A.evaluate(() => document.querySelector("#micBtn").hidden && !document.querySelector('[data-act="attach"]').hidden));
 
     // A question from A: both tabs show it once, and the same answer streaming in, then the whole answer
     setOllama({ mode: "slow", slow_delay: 0.35 });
@@ -631,6 +649,202 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await A.evaluate(() => send("research.set", { measure: false, participant: "" }));
     await sleep(500);
     check("research: the label goes when measuring is off", await B.evaluate(() => document.querySelector("#tbResearch").hidden));
+
+    // ---- Files in chats (step 4) ----
+    const nf = (n) => n.toLocaleString("en-US");
+    const filesView = () => ({
+        picked: picked.map((f) => ({ name: f.name, state: f.state, error: f.error })),
+        msgs: [...document.querySelectorAll("#chatMsgs .msg.user")].map((e) => [...e.querySelectorAll(".file-chip")].map((c) => ({ id: c.dataset.file, state: c.dataset.state, text: c.textContent.trim() }))),
+        pin: document.querySelector("#chatPin").hidden ? "" : document.querySelector("#chatPin").textContent,
+        sendOff: document.querySelector("#chatSend").disabled, placeholder: document.querySelector("#chatInput").placeholder,
+        uploads: window.__sockets.filter((u) => u.endsWith("/files/upload")).length,
+    });
+    const fv = (p) => p.evaluate(filesView);
+    // Picks files through the composer's own file input, as the file dialog would. Each is {name, type, text} or
+    // {name, type, bytes}; {name, size} makes a file of that many zero bytes in the page.
+    const pick = (p, files) => p.evaluate((files) => {
+        const dt = new DataTransfer();
+        for (const f of files) dt.items.add(new File([f.text != null ? f.text : f.size != null ? new Uint8Array(f.size) : new Uint8Array(f.bytes)], f.name, { type: f.type || "" }));
+        const el = document.querySelector("#fileInput");
+        el.files = dt.files;
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        // Right after picking, before any upload can have finished
+        return { sendOff: document.querySelector("#chatSend").disabled, states: picked.map((x) => x.state) };
+    }, files);
+    const NOTES = "# Notes\n" + "Plants make sugar from light, water and carbon dioxide. ".repeat(45);
+    const PLAN = "Plan: read chapter 3, then do the exercises.";
+    const PNG = [137, 80, 78, 71, 13, 10, 26, 10, ...Array.from({ length: 3000 }, (_, i) => (i * 37 + 11) % 256)];
+    setOllama({ mode: "normal" });
+    await Promise.all([A, B].map(toChat));
+    await A.evaluate(() => { ACTIONS.newChat.run(); window.__sockets = []; });
+
+    // Over 20 MB is refused before anything is sent (F1)
+    await pick(A, [{ name: "big.bin", size: 20 * 1024 * 1024 + 1 }]);
+    await sleep(300);
+    let fa = await fv(A);
+    check("files: a file over 20 MB is refused in the console, before any upload starts",
+        fa.picked.length === 1 && fa.picked[0].state === "failed" && /at most 20 MB/.test(fa.picked[0].error) && fa.uploads === 0, J(fa));
+    await A.evaluate(() => document.querySelector('#fileChips [data-act^="unattach:"]')?.click());
+    check("files: its × removes it", (await fv(A)).picked.length === 0);
+
+    // A finished upload removed with × before sending is deleted from the robot at once (S4-24)
+    await pick(A, [{ name: "oops.txt", type: "text/plain", text: "attached by mistake" }]);
+    await until(A, () => picked.length === 1 && picked[0].state === "done", 5000);
+    const oopsId = await A.evaluate(() => picked[0]?.id || null);
+    await clearSent(A);
+    await A.evaluate(() => document.querySelector('#fileChips [data-act^="unattach:"]')?.click());
+    await sleep(500);
+    const oopsSent = (await sentBy(A)).filter((x) => x.verb === "chat.file.delete").map((x) => x.args.id);
+    const oopsAgain = await A.evaluate((id) => send("chat.file.delete", { id }).then((a) => a?.code || (a?.ok ? "ok" : "")), oopsId);
+    check("files: × on a finished upload not sent yet deletes it from the robot (chat.file.delete; the robot then doesn't know the id)",
+        !!oopsId && J(oopsSent) === J([oopsId]) && oopsAgain === "INVALID_ARGS" && (await fv(A)).picked.length === 0, J({ oopsId, oopsSent, oopsAgain }));
+
+    // A short .txt first, read whole: it is pinned until a newer question has a readable file
+    await pick(A, [{ name: "plan.txt", type: "text/plain", text: PLAN }]);
+    await until(A, () => picked.length === 1 && picked[0].state === "done", 5000);
+    await ask(A, "Here is my plan");
+    await sleep(500);
+    await idle(A);
+    await sleep(400);
+    const planPin = `The robot is reading plan.txt (${PLAN.length} characters)`;
+    fa = await fv(A);
+    check("files: a short .txt read whole: the pin line names it with its length", fa.pin === planPin, J({ pin: fa.pin, want: planPin }));
+    await A.evaluate(() => { window.__sockets = []; });
+
+    // A .md and a .png: each uploads at once; Send waits for them
+    const right = await pick(A, [{ name: "notes.md", type: "text/markdown", text: NOTES }, { name: "photo.png", type: "image/png", bytes: PNG }]);
+    const uploaded = await until(A, () => picked.length === 2 && picked.every((f) => f.state === "done"), 8000);
+    fa = await fv(A);
+    check("files: Send is disabled while the picked files upload", right.sendOff && right.states.every((x) => x === "uploading" || x === "waiting"), J(right));
+    check("files: both upload over /files/upload, then Send is free; the box asks about the file",
+        uploaded && fa.uploads === 2 && !fa.sendOff && fa.placeholder === "Ask something about the file", J(fa));
+    await clearSent(A);
+    const reqsBefore = ollamaRequests().length;
+    await ask(A, "What do my notes say?");
+    await sleep(500);
+    await idle(A);
+    await sleep(500);
+    const sendArgs = (await sentBy(A)).find((x) => x.verb === "chat.send")?.args || {};
+    check("files: chat.send names both uploaded files (file_ids) and the composer is empty again",
+        Array.isArray(sendArgs.file_ids) && sendArgs.file_ids.length === 2 && (await fv(A)).picked.length === 0, J(sendArgs));
+    fa = await fv(A);
+    let fb = await fv(B);
+    const chipsOk = (v) => {
+        const m = v.msgs[v.msgs.length - 1] || [];
+        const md = m.find((c) => c.text.startsWith("notes.md")), png = m.find((c) => c.text.startsWith("photo.png"));
+        return m.length === 2 && m[0] === md && m[1] === png && /read by the robot \(first 1,500 characters\)/.test(md.text) && /not read by the robot/.test(png.text);
+    };
+    check("files: both files show under the question in A and in B, in the order picked: the .md read by the robot (first 1,500 characters), the .png not read",
+        chipsOk(fa) && chipsOk(fb), J({ a: fa.msgs, b: fb.msgs }));
+    const pinLine = `The robot is reading notes.md (first 1,500 of ${nf(NOTES.length)} characters)`;
+    check("files: the pin line under the chat's header says what the robot reads, in both tabs", fa.pin === pinLine && fb.pin === pinLine, J({ a: fa.pin, b: fb.pin, want: pinLine }));
+    let reqs = ollamaRequests().slice(reqsBefore);
+    const r1 = reqs[reqs.length - 1]?.messages || [];
+    check("files: the fake Ollama's request has the system prompt, then the file's text as its own user message, then the question",
+        reqs.length >= 1 && r1[0]?.role === "system" && r1[1]?.role === "user" &&
+        (r1[1]?.content || "").startsWith(`The student shared notes.md (first 1,500 of ${nf(NOTES.length)} characters):\n`) && (r1[1]?.content || "").includes(NOTES.slice(0, 300)) &&
+        !(r1[1]?.content || "").includes(NOTES) && r1[r1.length - 1]?.content === "What do my notes say?", J(r1.map((m) => ({ role: m.role, content: String(m.content).slice(0, 80) }))));
+    await ask(A, "And what else?");
+    await sleep(500);
+    await idle(A);
+    reqs = ollamaRequests().slice(reqsBefore);
+    const r2 = reqs[reqs.length - 1]?.messages || [];
+    check("files: the next question's request starts with the same system prompt and file, byte for byte (pinned)",
+        reqs.length >= 2 && J(r2.slice(0, 2)) === J(r1.slice(0, 2)) && r2[r2.length - 1]?.content === "And what else?", J(r2.map((m) => ({ role: m.role, content: String(m.content).slice(0, 80) }))));
+
+    // Download in B: the same bytes
+    const pngId = (await fv(B)).msgs.flat().find((c) => c.text.startsWith("photo.png"))?.id;
+    const mdId = (await fv(B)).msgs.flat().find((c) => c.text.startsWith("notes.md"))?.id;
+    await B.evaluate((id) => { window.__saved = []; document.querySelector(`[data-act="getFile:${id}"]`)?.click(); }, pngId);
+    const gotFile = await until(B, () => window.__saved.length > 0, 5000);
+    const dlB = await B.evaluate(() => window.__saved[0] || null);
+    check("files: clicking a file in B downloads it over /files/download with the same name and bytes",
+        gotFile && dlB?.name === "photo.png" && Buffer.from(dlB.b64, "base64").equals(Buffer.from(PNG)), J({ gotFile, name: dlB?.name, size: dlB?.size }));
+
+    // Delete in A: asked first; B shows it deleted, and the pin ends
+    await A.evaluate((id) => document.querySelector(`[data-act="deleteFile:${id}"]`)?.click(), mdId);
+    const askedFile = await A.evaluate(() => !document.querySelector("#confirmBg").hidden && /Delete this file/.test(document.querySelector("#confirmH").textContent));
+    await click(A, "confirmGo");
+    await until(B, (id) => document.querySelector(`#chatMsgs [data-file="${id}"]`)?.dataset.state === "deleted", 5000, mdId);
+    await sleep(400);
+    fa = await fv(A); fb = await fv(B);
+    const mdIn = (v) => v.msgs.flat().find((c) => c.id === mdId);
+    check("files: a file deleted in A (asked first) shows \"deleted\" in B, without a download; its name stays",
+        askedFile && mdIn(fb)?.state === "deleted" && /^notes\.md.*deleted$/.test(mdIn(fb)?.text || "") && !(await B.evaluate((id) => !!document.querySelector(`[data-act="getFile:${id}"]`), mdId)), J({ askedFile, b: mdIn(fb) }));
+    check("files: …and the pin goes back to the older question's plan.txt, in both tabs (S4-03)", fa.pin === planPin && fb.pin === planPin, J({ a: fa.pin, b: fb.pin, want: planPin }));
+
+    // ---- The Research section in Settings (FE1) ----
+    await Promise.all([A, B].map((p) => p.evaluate(() => go("settings"))));
+    const exportShown = (p) => p.evaluate(() => !document.querySelector("#exportRow").hidden && !!document.querySelector("#exportBtn").offsetParent);
+    const researchOf = (p) => p.evaluate(async () => {
+        const r = (await send("research.status"))?.result || {};
+        return { measure: r.measure, waiting: r.waiting, participant: r.participant ?? null, sw: document.querySelector("#setMeasure").checked,
+            wsw: document.querySelector("#setWaiting").checked, box: document.querySelector("#setParticipant").value, log: document.querySelector('[data-slot="researchLog"]').textContent };
+    });
+    check("research: the export button is hidden while research mode is off", !(await exportShown(A)) && !(await exportShown(B)));
+    await setInput(A, "research.measure", true);
+    await sleep(600);
+    let rb = await researchOf(B);
+    check("research: the measure switch in A turns measuring on; B's switch follows", rb.measure === true && rb.sw === true && /timing/i.test(rb.log), J(rb));
+    await setInput(A, "research.waiting", true);
+    await sleep(600);
+    rb = await researchOf(B);
+    check("research: the waiting switch in A turns waiting on; B's switch follows", rb.waiting === true && rb.wsw === true, J(rb));
+    await clearSent(A);
+    await A.evaluate(() => { const el = document.querySelector("#setParticipant"); el.value = "P 07!"; el.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector('[data-act="setParticipant"]').click(); });
+    await sleep(400);
+    const badCode = await A.evaluate(() => ({ err: document.querySelector("#participantErr").hidden ? "" : document.querySelector("#participantErr").textContent }));
+    check("research: a participant code that breaks the pattern is refused before sending", badCode.err.length > 0 && !(await sentBy(A)).some((x) => x.verb === "research.set"), J(badCode));
+    await A.evaluate(() => { const el = document.querySelector("#setParticipant"); el.value = "P08"; el.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector('[data-act="setParticipant"]').click(); });
+    await sleep(700);
+    rb = await researchOf(B);
+    const chipB = await B.evaluate(() => document.querySelector("#tbResearch").textContent);
+    check("research: the participant box in A sets the code; B's box and header chip follow", rb.participant === "P08" && rb.box === "P08" && chipB === "Research · P08", J({ rb, chipB }));
+    check("research: with research mode on, the export button shows in both tabs", (await exportShown(A)) && (await exportShown(B)));
+
+    // One question while measuring, so the log has a line; then the export
+    await toChat(A);
+    await pick(A, [{ name: "photo.png", type: "image/png", bytes: PNG }]);
+    await until(A, () => picked.length === 1 && picked[0].state === "done", 5000);
+    await ask(A, "A question while measuring");
+    await sleep(500);
+    await idle(A);
+    const exportChat = (await cv(A)).openId;
+    await A.evaluate(() => { go("settings"); window.__saved = []; });
+    await click(A, "exportAll");
+    const exported = await until(A, () => window.__saved.length > 0, 15000);
+    const zip = await A.evaluate(() => ({ saved: window.__saved[0] || null, note: document.querySelector("#exportNote").textContent, err: document.querySelector("#exportErr").textContent }));
+    let parts = null;
+    if (zip.saved) {
+        const zpath = path.join(CTL, zip.saved.name.replace(/[^\w.-]/g, "_"));
+        fs.writeFileSync(zpath, Buffer.from(zip.saved.b64, "base64"));
+        // Read with Python's standard library: the names in the zip, chats.json, and whether chats.db opens
+        parts = JSON.parse(execFileSync("python3", ["-I", "-c", `
+import json, sqlite3, sys, tempfile, zipfile, os
+z = zipfile.ZipFile(sys.argv[1])
+names = z.namelist()
+out = {"names": names, "manifest": json.loads(z.read("manifest.json")) if "manifest.json" in names else None}
+out["chats_json"] = isinstance(json.loads(z.read("chats.json")), (dict, list)) if "chats.json" in names else False
+try:
+    d = tempfile.mkdtemp(); p = os.path.join(d, "chats.db")
+    open(p, "wb").write(z.read("chats.db"))
+    out["db_tables"] = sorted(r[0] for r in sqlite3.connect(p).execute("select name from sqlite_master where type='table'"))
+except Exception as exc:
+    out["db_error"] = str(exc)
+print(json.dumps(out))`, zpath], { encoding: "utf8" }));
+    }
+    const nm = parts?.names || [];
+    check("export: the zip downloads, named rsc-export-s<start count>-<YYYYMMDD-HHMM>.zip",
+        exported && /^rsc-export-s\d+-\d{8}-\d{4}\.zip$/.test(zip.saved?.name || "") && /Saved/.test(zip.note), J({ exported, name: zip.saved?.name, note: zip.note, err: zip.err }));
+    check("export: it has the five parts: manifest.json, timing/*.jsonl, chats.db (it opens), chats.json, files/<chat id>/<name>",
+        nm.includes("manifest.json") && nm.some((n) => /^timing\/.+\.jsonl$/.test(n)) && (parts?.db_tables || []).includes("files") && parts?.chats_json === true &&
+        nm.includes(`files/${exportChat}/photo.png`), J(parts));
+
+    // Research mode off again: the export button goes
+    await A.evaluate(() => send("research.set", { measure: false, waiting: false, participant: "" }));
+    await sleep(600);
+    check("research: with measuring and waiting off again, the export button is hidden in both tabs", !(await exportShown(A)) && !(await exportShown(B)));
+    check("research: …and B's switches and box follow", J(await researchOf(B).then((r) => [r.sw, r.wsw, r.box])) === J([false, false, ""]));
 
     // The model failing: a clear message, and the composer free again
     await A.evaluate(() => go("chat"));
