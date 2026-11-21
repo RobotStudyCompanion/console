@@ -48,6 +48,7 @@
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.4 6.6a8 8 0 1 0 11.2 0"/></symbol>
     <symbol id="i-unplug" viewBox="0 0 24 24"><path d="M9 3v4M15 3v4M7 7h10v3a5 5 0 0 1-10 0zM12 15v6"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H10l-6 4z"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h8M16 6h4M4 12h2M10 12h10M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></symbol>
     <symbol id="i-log" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></symbol>
@@ -99,13 +100,12 @@
                 <button type="button" class="icon-btn" id="burger" data-act="menu" aria-label="Open menu" aria-haspopup="true" aria-expanded="false" aria-controls="menu"><svg class="ic"><use href="#i-menu"/></svg></button>
                 <div class="tb-id">
                     <h1 class="tb-title" id="tbTitle">Console</h1>
-                    <div class="tb-robot"><span class="dot" aria-hidden="true"></span><span class="tb-name" id="tbName"></span><span class="chip" id="tbReady">connecting</span></div>
-                    <span class="chip research" id="tbResearch" hidden></span>
+                    <div class="tb-robot"><span class="dot" aria-hidden="true"></span><span class="tb-name" id="tbName"></span><span class="chip" id="tbReady">connecting</span><span class="chip research" id="tbResearch" hidden></span></div>
                 </div>
                 <div class="tb-spacer"></div>
                 <img class="tb-logo" src="rsc-logo.png" alt="RSC, Robot Study Companion" width="38" height="32">
                 <button type="button" class="btn log-toggle" id="logToggle" data-act="toggleLog" aria-pressed="true">Log<span class="badge" id="tbLogBadge" hidden></span></button>
-                <button type="button" class="btn stop" id="stopAll" data-act="stopAll" aria-label="Stop all motors"><svg class="ic"><use href="#i-stop"/></svg><span>Stop all</span></button>
+                <button type="button" class="btn stop" id="stopAll" data-act="stopAll" aria-label="Stop all" title="Stop the flippers"><svg class="ic"><use href="#i-stop"/></svg><span>Stop all</span></button>
             </header>
             <div class="reconnect-bar" id="reconnectBar" role="status" hidden><i class="spin" aria-hidden="true"></i><span>Reconnecting…</span></div>
 
@@ -115,14 +115,17 @@
                 </main>
 
                 <main class="page page-chat" id="pageChat" aria-labelledby="tbTitle" hidden>
-                    <aside class="chat-side" aria-label="Chats">
+                    <aside class="chat-side" id="chatSide" aria-label="Chats">
                         <div id="chatSideList"></div>
                         <button type="button" class="btn" data-act="newChat"><svg class="ic"><use href="#i-plus"/></svg>New chat</button>
                     </aside>
+                    <div class="side-grip" id="chatSideGrip" tabindex="0" role="separator" aria-orientation="vertical" aria-controls="chatSide" aria-label="Resize the chat list with the arrow keys" title="Drag to resize, double-click to reset"></div>
+                    <div class="side-scrim" id="chatSideScrim" data-act="chatSide:close" hidden></div>
                     <div class="chat-main">
                         <div class="chat-head">
+                            <button type="button" class="icon-btn" id="chatSideBtn" data-act="chatSide" aria-controls="chatSide" aria-expanded="true" aria-label="Hide the chat list" title="Hide the chat list"><svg class="ic"><use href="#i-sidebar"/></svg></button>
                             <h2 id="chatTitle"></h2>
-                            <button type="button" class="icon-btn" data-act="newChat" aria-label="New chat" title="New chat"><svg class="ic"><use href="#i-plus"/></svg></button>
+                            <button type="button" class="icon-btn chat-new" data-act="newChat" aria-label="New chat" title="New chat"><svg class="ic"><use href="#i-plus"/></svg></button>
                         </div>
                         <div class="chat-scroll" id="chatScroll"><div class="chat-msgs" id="chatMsgs" aria-live="polite"></div></div>
                         <form class="composer" id="composer">
@@ -164,7 +167,7 @@
                             <p class="form-err" id="promptErr" role="alert" hidden></p>
                             <div class="row">
                                 <button type="button" class="btn primary" data-act="savePrompt">Save</button>
-                                <button type="button" class="btn ghost" data-act="resetPrompt">Reset to default</button>
+                                <button type="button" class="btn" data-act="resetPrompt">Reset to default</button>
                             </div>
                             <p class="hint">Saving changes how the robot answers, for everyone.</p>
                             <label class="switch-row" for="setOnboarding" data-field="settings.onboarding"><span>Show the welcome (onboarding) on first start</span><input type="checkbox" role="switch" id="setOnboarding" data-k="settings.onboarding"><span class="switch" aria-hidden="true"></span></label>
@@ -214,10 +217,6 @@
 <nav class="menu" id="menu" aria-label="Main menu" hidden>
     <button type="button" class="menu-item" data-act="nav:console" data-nav="console"><svg class="ic"><use href="#i-sliders"/></svg>Console</button>
     <button type="button" class="menu-item" data-act="nav:chat" data-nav="chat"><svg class="ic"><use href="#i-chat"/></svg>Chat</button>
-    <div class="menu-chats" id="menuChats">
-        <div id="menuChatList"></div>
-        <button type="button" class="menu-item" data-act="newChat"><svg class="ic"><use href="#i-plus"/></svg>New chat</button>
-    </div>
     <button type="button" class="menu-item" disabled><svg class="ic"><use href="#i-routine"/></svg>Routines<span class="chip">Soon</span></button>
     <button type="button" class="menu-item" disabled><svg class="ic"><use href="#i-dash"/></svg>Dashboard<span class="chip">Soon</span></button>
     <div class="menu-sep"></div>
@@ -236,7 +235,7 @@
         <div class="row">
             <button type="button" class="btn danger" id="powerReboot" data-act="power:reboot">Restart</button>
             <button type="button" class="btn danger" id="powerOff" data-act="power:poweroff">Shut down</button>
-            <button type="button" class="btn ghost" data-act="closePower">Cancel</button>
+            <button type="button" class="btn" data-act="closePower">Cancel</button>
         </div>
     </div>
 </div>
@@ -247,7 +246,7 @@
         <p class="dim">Everything goes back to its initial settings.</p>
         <div class="row">
             <button type="button" class="btn danger" data-act="resetAllGo">Reset everything</button>
-            <button type="button" class="btn ghost" data-act="closeReset">Cancel</button>
+            <button type="button" class="btn" data-act="closeReset">Cancel</button>
         </div>
     </div>
 </div>
@@ -258,7 +257,7 @@
         <p id="confirmBody" class="dim"></p>
         <div class="row">
             <button type="button" class="btn danger" id="confirmGo" data-act="confirmGo"></button>
-            <button type="button" class="btn ghost" data-act="closeConfirm">Cancel</button>
+            <button type="button" class="btn" data-act="closeConfirm">Cancel</button>
         </div>
     </div>
 </div>
@@ -271,7 +270,7 @@
         <p class="form-err" id="presetErr" role="alert" hidden></p>
         <div class="row">
             <button type="submit" class="btn primary">Save preset</button>
-            <button type="button" class="btn ghost" data-act="closePreset">Cancel</button>
+            <button type="button" class="btn" data-act="closePreset">Cancel</button>
         </div>
     </form>
 </div>

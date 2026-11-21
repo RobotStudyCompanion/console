@@ -116,6 +116,16 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
         el.dispatchEvent(new Event("input", { bubbles: true }));
     }, k, v);
     const sentBy = (p) => p.evaluate(() => window.__sent);
+    const clickSel = (p, sel) => p.evaluate((s) => document.querySelector(s).click(), sel);
+    const micLabel = (p) => p.evaluate(() => document.querySelector('[data-act="quickMic"]').textContent.trim());
+    // The ring as a tab shows it: its mode, and the colour it would send
+    const ringOf = (p) => p.evaluate(() => ({ mode: S.ring.mode, rgb: Object.values(ringParams()) }));
+    // Disconnects a tab and connects it again, as a person would (its per-robot state starts fresh)
+    async function reconnectBy(p) {
+        await p.evaluate(() => disconnect());
+        await reconnectTab(p);
+        await p.evaluate(() => { go("console"); selectPart("face"); });
+    }
     const clearSent = (p) => p.evaluate(() => { window.__sent = []; });
     const shot = (p, name) => (SHOTS ? p.screenshot({ path: path.join(SHOTS, name + ".png") }) : null);
     const errLog = (p) => p.evaluate(() => LOG.filter((e) => e.kind === "err").map((e) => e.text));
@@ -245,16 +255,21 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     v = await all();
     check("the screen's slider, host_vol:70: every tab at 70", v.every((x) => x.sound.volume === 70), J(v.map((x) => x.sound)));
     check("nothing the host writes back is a host_* line", !lines.some((l) => l.startsWith("host_")), J(lines));
+    const micOnLabel = await micLabel(A);
     await click(A, "quickMic");
     await sleep(500);
     lines = newLines();
     b = await B.evaluate(view);
     check("A mic off: B follows, the screen gets mic_mute:on", b.micOn === false && lines.includes("mic_mute:on"), J({ b: b.micOn, lines }));
+    let micLabels = await Promise.all([A, B].map(micLabel));
+    check("RV1: the mic button reads \"Mute mic\", and \"Unmute mic\" in every tab once the mic is off", micOnLabel === "Mute mic" && micLabels.every((t) => t === "Unmute mic"), J({ micOnLabel, micLabels }));
     inject("host_mic");
     await sleep(600);
     lines = newLines();
     v = await all();
     check("the screen's mic button: every tab mic on, the screen gets mic_mute:off", v.every((x) => x.micOn === true) && lines.includes("mic_mute:off"), J({ v: v.map((x) => x.micOn), lines }));
+    micLabels = await Promise.all([A, B].map(micLabel));
+    check("RV1: …and \"Mute mic\" again in every tab once it's on", micLabels.every((t) => t === "Mute mic"), J(micLabels));
 
     // ---- Mute sticks (review C1) ----
     await sleep(2000);
@@ -271,6 +286,8 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await A.evaluate(() => userSet("sound.muted", true));
     await sleep(500);
     await A.evaluate(() => { ACTIONS.savePreset.run(); $("#presetName").value = "Muted"; $("#presetForm").requestSubmit(); });
+    check("RV3: the Presets button is hidden; Reset everything stays",
+        await A.evaluate(() => document.querySelector("#presetBtn").offsetParent === null && document.querySelector('[data-act="resetAll"]').offsetParent !== null));
     check("the preset was saved muted", await A.evaluate(() => PRESETS.find((p) => p.name === "Muted")?.snap.sound.muted === true));
     await A.evaluate(() => userSet("sound.muted", false));
     await sleep(2200);
@@ -292,6 +309,28 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await sleep(600);
     b = await B.evaluate(view);
     check("ring and button light follow in B", b.ring === "solid" && b.led === "pulse", J(b));
+
+    // ---- The ring's colour in a tab that connects later, or reconnects (RB1/RC4) ----
+    const ringA = await ringOf(A);
+    const ctxE = await browser.createBrowserContext();
+    const E = await open(ctxE, "E");
+    const ringE = await ringOf(E);
+    check("ring: a tab that connects later shows the colour set in A (ring.status current_params), not its own default",
+        ringE.mode === "solid" && J(ringE.rgb) === J(ringA.rgb) && (await sentBy(E)).some((s) => s.verb === "ring.status"), J({ ringA, ringE }));
+    await E.close();
+    await ctxE.close();
+    await A.evaluate(() => send("ring.mode", { mode: "pulse", params: { rgb: [200, 100, 0], period_ms: 1500 } }));
+    await sleep(500);
+    let ringB = await ringOf(B);
+    check("ring: a colour sent as rgb shows in B from the ring.mode event", ringB.mode === "pulse" && J(ringB.rgb) === J([200, 100, 0]), J(ringB));
+    await reconnectBy(B);
+    ringB = await ringOf(B);
+    check("ring: B disconnected and connected again shows the robot's colour (sent as rgb), not its own default", ringB.mode === "pulse" && J(ringB.rgb) === J([200, 100, 0]), J(ringB));
+    await A.evaluate(() => send("ring.off"));
+    await sleep(300);
+    await reconnectBy(B);
+    ringB = await ringOf(B);
+    check("ring: after ring.off (current_mode null) a tab connecting again shows the ring off", ringB.mode === "off", J(ringB));
 
     // ---- The screen restarts ----
     await click(A, "sel:face");
@@ -430,8 +469,106 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     ca = await cv(A);
     check("chat: …the answer finishes in its own chat (seen in B), and A stays where it was", lastAi(cb).text === ANSWER && lastAi(cb).status === "done" && ca.openId === chat1, J({ b: lastAi(cb), a: ca.openId }));
 
-    // Deleting
-    await A.evaluate((id) => ACTIONS.deleteChat.run(id), chat1);
+    // The chat list as a sidebar (RV12, RQ4a–e): beside the chat on wide screens, a drawer on phones, resizable, remembered
+    const sideOf = (p) => p.evaluate(() => {
+        const page = document.querySelector("#pageChat"), side = document.querySelector("#chatSide"), main = document.querySelector(".chat-main");
+        const btn = document.querySelector("#chatSideBtn"), r = side.getBoundingClientRect();
+        return {
+            open: page.dataset.side === "open" && !!side.offsetParent, expanded: btn.getAttribute("aria-expanded"), btn: !!btn.offsetParent,
+            w: Math.round(r.width), left: Math.round(r.left), mainW: Math.round(main.getBoundingClientRect().width), pageW: page.clientWidth,
+            scrim: !document.querySelector("#chatSideScrim").hidden, saved: JSON.parse(localStorage.getItem("rsc.app.ui") || "{}").chats || null,
+            items: [...document.querySelectorAll("#chatSideList .chat-item")].map((b) => b.dataset.act.slice("openChat:".length)),
+            groups: [...document.querySelectorAll("#chatSideList .side-label")].map((e) => e.textContent),
+            marks: document.querySelectorAll("#chatSideList .robot-mark").length,
+            burgerChats: document.querySelectorAll("#menu .chat-item, #menu [data-act=newChat]").length,
+            pop: document.querySelectorAll("#chatPop, #chatPickBtn").length,
+            plus: !!document.querySelector(".chat-head .chat-new").offsetParent,
+        };
+    });
+    // Drags the sidebar's edge by dx with the mouse, as a person would
+    async function dragEdge(p, dx) {
+        await p.bringToFront();
+        const [x, y] = await p.evaluate(() => { const r = document.querySelector("#chatSideGrip").getBoundingClientRect(); return [r.left + r.width / 2, r.top + 150]; });
+        await p.mouse.move(x, y);
+        await p.mouse.down();
+        await p.mouse.move(x + dx, y, { steps: 6 });
+        await p.mouse.up();
+        return (await sideOf(p)).w;
+    }
+    let sd = await sideOf(A);
+    check("sidebar: on a wide screen the chats are beside the conversation, open at first, by day, the robot's chat marked",
+        sd.open && sd.expanded === "true" && sd.btn && sd.w === 260 && sd.items.length === 2 && sd.items.includes(chat1) && sd.items.includes(chat2) && sd.groups[0] === "Today" && sd.marks === 1, J(sd));
+    check("sidebar: no chat dropdown, no chats in the burger menu, and no \"+\" by the name on a wide screen", sd.pop === 0 && sd.burgerChats === 0 && !sd.plus, J(sd));
+    await clickSel(A, "#chatSideBtn");
+    const wideClosed = await sideOf(A);
+    await clickSel(A, "#chatSideBtn");
+    sd = await sideOf(A);
+    check("sidebar: its button closes it (the chat takes the whole width) and opens it again, on a wide screen",
+        !wideClosed.open && wideClosed.expanded === "false" && wideClosed.mainW === wideClosed.pageW && sd.open && sd.expanded === "true" && sd.mainW < sd.pageW, J({ wideClosed, sd }));
+    await clickSel(A, `#chatSideList [data-act="openChat:${chat2}"]`);
+    await sleep(600);
+    ca = await cv(A);
+    sd = await sideOf(A);
+    check("sidebar: picking a chat opens it; on a wide screen the sidebar stays open", ca.openId === chat2 && ca.users.length > 0 && sd.open, J({ open: ca.openId, sd }));
+    await clickSel(A, '#chatSide [data-act="newChat"]');
+    ca = await cv(A);
+    check("sidebar: \"New chat\" shows a blank chat", ca.openId === null && ca.title === "New chat", J(ca));
+    const widths = [await dragEdge(A, 100), await dragEdge(A, 400), await dragEdge(A, -600)];
+    await A.evaluate(() => document.querySelector("#chatSideGrip").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    sd = await sideOf(A);
+    check("sidebar: dragging its edge resizes it within 180–480 px; double-clicking the edge goes back to 260 px",
+        J(widths) === J([360, 480, 180]) && sd.w === 260 && sd.saved?.w === 260, J({ widths, sd }));
+
+    // On a phone: a drawer over the chat, closed at first
+    await A.setViewport({ width: 390, height: 760 });
+    await sleep(200);
+    sd = await sideOf(A);
+    check("sidebar: on a phone it starts closed, its button shows, and so does the \"+\" by the name", !sd.open && sd.expanded === "false" && sd.btn && sd.plus, J(sd));
+    await clickSel(A, "#chatSideBtn");
+    sd = await sideOf(A);
+    const btnFree = await A.evaluate(() => { const r = document.querySelector("#chatSideBtn").getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("#chatSideBtn") !== null; });
+    check("sidebar: on a phone its button opens it as a drawer over the chat (the chat keeps its width), and stays reachable",
+        sd.open && sd.scrim && sd.left === 0 && sd.mainW === sd.pageW && sd.w > 200 && sd.w <= sd.pageW - 48 && btnFree, J({ sd, btnFree }));
+    await clickSel(A, `#chatSideList [data-act="openChat:${chat1}"]`);
+    await sleep(600);
+    ca = await cv(A);
+    sd = await sideOf(A);
+    check("sidebar: on a phone picking a chat opens it and closes the drawer", ca.openId === chat1 && !sd.open && !sd.scrim, J({ open: ca.openId, sd }));
+    await clickSel(A, "#chatSideBtn");
+    await A.bringToFront();
+    await A.mouse.click(375, 400);
+    const tapClosed = !(await sideOf(A)).open;
+    await clickSel(A, "#chatSideBtn");
+    await A.keyboard.press("Escape");
+    const escClosed = !(await sideOf(A)).open && await A.evaluate(() => document.activeElement?.id === "chatSideBtn");
+    await clickSel(A, "#chatSideBtn");
+    await clickSel(A, "#chatSideBtn");
+    const btnClosed = !(await sideOf(A)).open;
+    check("sidebar: on a phone the drawer closes on a tap outside, on Escape, and with its button", tapClosed && escClosed && btnClosed, J({ tapClosed, escClosed, btnClosed }));
+    await A.setViewport({ width: 1280, height: 860 });
+    await sleep(200);
+    sd = await sideOf(A);
+    check("sidebar: back on a wide screen it is open again (the drawer doesn't change the wide setting)", sd.open && sd.w === 260, J(sd));
+
+    // Closed and dragged wider, then reloaded: both kept in this browser (rsc.app.ui)
+    await dragEdge(A, 50);
+    await clickSel(A, "#chatSideBtn");
+    await A.reload({ waitUntil: "load" });
+    await reconnectTab(A);
+    await toChat(A);
+    const afterReload = await sideOf(A);
+    await clickSel(A, "#chatSideBtn");
+    sd = await sideOf(A);
+    check("sidebar: closed and its width survive a reload (rsc.app.ui); opened again it has the dragged width",
+        !afterReload.open && afterReload.saved?.open === false && afterReload.saved?.w === 310 && sd.open && sd.w === 310, J({ afterReload, sd }));
+    await A.evaluate(() => document.querySelector("#chatSideGrip").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    await clickSel(A, `#chatSideList [data-act="openChat:${chat1}"]`);
+    await sleep(600);
+
+    // Deleting, from the sidebar
+    await clickSel(A, `#chatSideList [data-act="deleteChat:${chat1}"]`);
+    check("sidebar: a chat's delete button asks first",
+        await A.evaluate(() => !document.querySelector("#confirmBg").hidden && /Delete this chat/.test(document.querySelector("#confirmH").textContent)));
     await click(A, "confirmGo");
     await sleep(800);
     ca = await cv(A); cb = await cv(B);
@@ -476,6 +613,19 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await sleep(800);
     const chips = await Promise.all([A, B].map((p) => p.evaluate(() => { const c = document.querySelector("#tbResearch"); return c.hidden ? "" : c.textContent; })));
     check("research: the label shows \"Research · P07\" in both tabs", chips.every((t) => t === "Research · P07"), J(chips));
+    const header = [];
+    for (const w of [1280, 760, 600, 521, 440, 390]) {
+        await A.setViewport({ width: w, height: 860 });
+        header.push(await A.evaluate((w) => {
+            const box = (e) => e.getBoundingClientRect(), logo = document.querySelector(".tb-logo"), title = box(document.querySelector("#tbTitle"));
+            const shown = [...document.querySelectorAll(".tb-robot > *")].filter((e) => e.offsetParent && box(e).width > 0);
+            const research = document.querySelector("#tbResearch");
+            return { w, research: !!research.offsetParent && box(research).top >= title.bottom - 1,
+                clear: !logo.offsetParent || shown.every((e) => box(e).right <= box(logo).left) };
+        }, w));
+    }
+    await A.setViewport({ width: 1280, height: 860 });
+    check("RV4: the header chips sit on a second line under the title, clear of the logo, at every width", header.every((h) => h.research && h.clear), J(header));
     cb = await cv(B);
     check("research: a new participant clears the robot's chat; B shows a blank chat", hadChat && cb.activeId === null && cb.openId === null, J(cb));
     await A.evaluate(() => send("research.set", { measure: false, participant: "" }));
@@ -486,7 +636,10 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await A.evaluate(() => go("chat"));
     for (const [mode, how] of [["404", "model_missing"], ["down", ""]]) {
         setOllama({ mode });
+        const aisBefore = (await cv(A)).ais.length;
         await ask(A, `Question with Ollama ${mode}`);
+        // Its own answer must have ended: idle() alone can be true before the question's turn has started
+        await until(A, (n) => { const m = document.querySelectorAll("#chatMsgs .msg.ai"); return m.length > n && !!m[m.length - 1].dataset.status; }, 12000, aisBefore);
         await idle(A, 12000);
         ca = await cv(A);
         check(`chat: with Ollama ${mode === "404" ? "missing the model (404)" : "down"}: a clear message, and Send is free again`,
@@ -501,6 +654,43 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     const unstalled = await idle(A, 2000);
     ca = await cv(A);
     check("chat: with Ollama stalled, the answer waits with dots and Stop ends it at once; Send is free again", dots && unstalled && lastAi(ca).status === "stopped" && ca.button === "Send", J({ dots, unstalled, ai: lastAi(ca) }));
+
+    // ---- Stop all (RV7/RV9): a flipper, the ring, the button light and an answer, stopped from B ----
+    const robotParts = (p) => p.evaluate(async () => {
+        const ps = (await send("peripherals.status"))?.result || {}, rs = (await send("ring.status"))?.result || {}, vol = (await send("audio.volume.get"))?.result || {};
+        return { left: ps.flippers?.left?.speed, ring: rs.current_mode, params: rs.current_params, led: ps.button_led?.mode, volume: vol.volume, muted: vol.muted };
+    });
+    await ask(A, "Question for Stop all");
+    const asking = await until(A, () => S.chat.state === "thinking", 5000);
+    await A.evaluate(() => { userSet("flip.left", 40); userSet("ring.hex", "#ff8800"); userSet("led.mode", "pulse"); });
+    await B.evaluate(() => go("console"));
+    await sleep(1200);
+    const running = await robotParts(B);
+    await clearSent(B);
+    await click(B, "stopAll");
+    const ended = await Promise.all([A, B].map((p) => idle(p, 3000)));
+    await until(B, () => !document.querySelector("#stopAll").hasAttribute("aria-busy"), 3000);
+    await sleep(800);
+    const stoppedParts = await robotParts(B);
+    const sentStop = (await sentBy(B)).map((s) => s.verb);
+    check("Stop all: everything was running first (flipper, ring, button light, answer)",
+        asking && running.left !== 0 && running.ring === "solid" && running.led === "pulse", J(running));
+    check("Stop all: B sends robot.stop_all, not flipper.stop_all", sentStop.includes("robot.stop_all") && !sentStop.includes("flipper.stop_all"), J(sentStop));
+    check("Stop all: on the robot the flipper, ring and button light are stopped; volume and mute unchanged",
+        stoppedParts.left === 0 && stoppedParts.ring === "off" && J(stoppedParts.params) === "{}" && stoppedParts.led === "off" && stoppedParts.volume === running.volume && stoppedParts.muted === running.muted, J({ running, stoppedParts }));
+    const tabsAfter = await Promise.all([A, B, C].map((p) => p.evaluate(() => ({ left: S.flip.left, right: S.flip.right, ring: S.ring.mode, led: S.led.mode, chat: S.chat.state }))));
+    check("Stop all: every tab shows the flippers stopped, the ring and button light off, and no answer running",
+        tabsAfter.every((t) => t.left === 0 && t.right === 0 && t.ring === "off" && t.led === "off" && t.chat === "idle"), J(tabsAfter));
+    ca = await cv(A);
+    check("Stop all: the answer ends as stopped (\"Stopped.\") and Send is free again", ended.every(Boolean) && lastAi(ca).status === "stopped" && lastAi(ca).note === "Stopped." && ca.button === "Send", J({ ended, ai: lastAi(ca) }));
+    check("Stop all: the button is back to \"Stop all\" once the robot confirms", (await B.evaluate(() => document.querySelector("#stopAll").textContent.trim())) === "Stop all");
+    await B.evaluate(() => { S.robot.verbs.delete("robot.stop_all"); render(); });
+    await clearSent(B);
+    await click(B, "stopAll");
+    await sleep(800);
+    const sentOld = (await sentBy(B)).map((s) => s.verb);
+    check("Stop all on a host without robot.stop_all sends flipper.stop_all, as before", sentOld.includes("flipper.stop_all") && !sentOld.includes("robot.stop_all"), J(sentOld));
+    await B.evaluate(() => { S.robot.verbs.add("robot.stop_all"); render(); });
     setOllama({ mode: "normal" });
 
     // The host restarts: the console reconnects by itself within 30 s, or goes to the Connect page

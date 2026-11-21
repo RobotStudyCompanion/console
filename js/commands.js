@@ -37,6 +37,17 @@ function stopMotion() {
     S.flip.right = 0;
     return send("flipper.stop_all", {}, { urgent: true });
 }
+// Stop all (RV7/RV9, Kevin 20 Nov): robot.stop_all stops everything that moves, lights, plays, records or answers,
+// and each part's own event (flipper state, ring.mode off, button_led.state, chat.done) then updates every console.
+// A robot whose rsc-host doesn't have it stops only the flippers, as before. Volume and mute stay as they are.
+const hasStopAll = () => supports("robot.stop_all");
+function stopEverything() {
+    if (!hasStopAll()) return stopMotion();
+    S.cal.holding = false;
+    S.flip.left = 0;
+    S.flip.right = 0;
+    return send("robot.stop_all", {}, { urgent: true });
+}
 
 // ---- Controls ----
 // One entry per control, keyed by its path in S (the data-k of its inputs). Every field is optional:

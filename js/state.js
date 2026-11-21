@@ -44,6 +44,10 @@ if (!S.ui.adv || typeof S.ui.adv !== "object") S.ui.adv = {};
 // Dead zone per flipper, in percent of full speed: below it the servo doesn't turn (left span 100 µs → 25 % is 25 µs)
 S.ui.dz = Object.assign({ left: 25, right: 25 }, S.ui.dz);
 if (!SPEEDS[S.ui.speed]) S.ui.speed = "medium";
+// The chat list beside the conversation: open or closed on wide screens, and its width (RQ4c, RQ4e)
+S.ui.chats = Object.assign({ open: true, w: CHAT_SIDE.def }, S.ui.chats);
+S.ui.chats.open = S.ui.chats.open !== false;
+S.ui.chats.w = Math.round(clamp(Number(S.ui.chats.w) || CHAT_SIDE.def, CHAT_SIDE.min, CHAT_SIDE.max));
 if (S.dock.state !== "closed") S.dock.state = "open";
 S.dock.w = clamp(Number(S.dock.w) || 380, 280, 640);
 S.dock.h = clamp(Number(S.dock.h) || 240, 140, 600);

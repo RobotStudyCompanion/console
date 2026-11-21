@@ -19,6 +19,7 @@ function go(view) {
     $("#logToggle").hidden = view === "settings";
     $$("[data-nav]").forEach((b) => (b.dataset.nav === view ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
     closeMenu();
+    closeChatDrawer();
     if (view === "console") renderConsole();
     if (view === "chat") renderChat();
     applyDock();
@@ -28,7 +29,6 @@ function go(view) {
 function placeMenu() { document.body.style.setProperty("--menu-top", Math.round($(".topbar").getBoundingClientRect().bottom) + "px"); }
 function openMenu() {
     placeMenu();
-    renderChatLists();
     $("#menu").hidden = false;
     $("#menuBackdrop").hidden = false;
     const b = $("#burger");

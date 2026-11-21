@@ -140,27 +140,31 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .scan-list li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); }
 .scan-list .rr-name { flex: 1; }
 
-/* ---- Top bar: menu button left, then title and robot on one baseline ---- */
+/* ---- Top bar: menu button left, then the title with the robot and its chips on a second line under it (RV4/RC5) ---- */
 .topbar { position: relative; display: flex; align-items: center; gap: 8px; padding: 8px 16px 8px 8px; border-bottom: 1px solid var(--line); background: var(--panel); min-height: 56px; }
 #burger { position: relative; z-index: 46; }
 #burger[aria-expanded="true"] { background: var(--panel-hi); color: var(--fg); }
-.tb-id { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.tb-title { margin: 0; font-size: 16px; line-height: 24px; font-weight: 650; }
+/* Ends before the centred logo (8px padding + 36px menu button + 8px gap to its left, 10px clear of the logo) */
+.tb-id { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: calc(50% - 69px); }
+.tb-title { margin: 0; font-size: 16px; line-height: 20px; font-weight: 650; }
 /* Address and readiness chip centred on one line: on a shared baseline the chip's padding pushed it off the text */
-.tb-robot { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 24px; color: var(--fg-dim); min-width: 0; }
+.tb-robot { display: flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12.5px; line-height: 20px; color: var(--fg-dim); min-width: 0; }
 .tb-robot .chip { flex: none; }
-.tb-name { font-family: var(--mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* When the line is too long for the room left of the logo, the address shrinks first, then the readiness chip
+   (its full text stays in its tooltip); the research label always shows whole */
+.tb-robot #tbReady { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tb-name { flex: 0 100 auto; min-width: 0; font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
 .tb-spacer { flex: 1; }
 .tb-logo { position: absolute; left: 50%; top: 50%; height: 32px; width: auto; transform: translate(-50%, -50%); pointer-events: none; }
-@media (max-width: 420px) { .tb-logo { display: none; } }
+@media (max-width: 420px) { .tb-logo { display: none; } .tb-id { max-width: none; } }
 .btn.stop { background: var(--err-soft); border-color: var(--err); color: var(--err); font-weight: 600; }
 .btn.stop:hover { background: var(--err); color: var(--on-err); }
 .btn.stop .ic { width: 14px; height: 14px; }
 .spin { width: 14px; height: 14px; flex: none; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 520px) {
-    .tb-name, .tb-robot .chip { display: none; }
+    .tb-name, .tb-robot #tbReady { display: none; }
     .btn.stop span { display: none; }
     .btn.stop { padding: 0 11px; }
 }
@@ -181,10 +185,6 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .menu-sep { height: 1px; flex: none; background: var(--line); margin: 6px 4px; }
 .menu-foot { display: flex; flex-direction: column; gap: 2px; margin-top: auto; }
 .menu-item.danger-t { color: var(--err); }
-.menu-chats { display: none; flex-direction: column; gap: 2px; }
-@media (max-width: 760px) {
-    body[data-view="chat"] .menu-chats { display: flex; }
-}
 
 /* ---- Controls ---- */
 .stack { display: flex; flex-direction: column; gap: 14px; }
@@ -343,11 +343,19 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .kv dt { color: var(--fg-dim); }
 .kv dd { margin: 0; font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
 
-/* ---- Chat: list of chats on the left, conversation on the right ---- */
-.page-chat { display: grid; grid-template-columns: 260px minmax(0, 1fr); padding: 0; overflow: hidden; }
-.chat-side { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow-y: auto; padding: 12px 10px; background: var(--panel); border-right: 1px solid var(--line); }
+/* ---- Chat: the list of chats is a sidebar on every width (RV12, Kevin 21 Nov): a column beside the conversation on
+   wide screens, a drawer over it on phones. Its button is at the left of the chat's header; the burger menu has no
+   chats. --side-w is the width it was dragged to (applyChatSide in js/chat.js) ---- */
+.page-chat { position: relative; display: grid; grid-template-columns: var(--side-w, 260px) minmax(0, 1fr); padding: 0; overflow: hidden; }
+.page-chat[data-side="closed"] { grid-template-columns: minmax(0, 1fr); }
+.page-chat[data-side="closed"] .chat-side, .page-chat[data-side="closed"] .side-grip { display: none; }
+.chat-side { display: flex; flex-direction: column; gap: 2px; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px 10px; background: var(--panel); border-right: 1px solid var(--line); }
 .chat-side .btn { justify-content: flex-start; margin-top: auto; }
 #chatSideList { padding-bottom: 12px; }
+/* Its edge: drag to resize, double-click for the usual width */
+.side-grip { position: absolute; z-index: 36; top: 0; bottom: 0; left: calc(var(--side-w, 260px) - 4px); width: 8px; cursor: ew-resize; touch-action: none; }
+.side-grip:hover, .side-grip:focus-visible { outline: none; background: linear-gradient(to right, transparent 3px, var(--accent) 3px 5px, transparent 5px); }
+.side-scrim { position: absolute; inset: 0; z-index: 34; background: var(--scrim); }
 .side-label { margin: 10px 0 2px; padding: 0 10px; font-size: 11px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--fg-dim); }
 /* A chat in the list: its title (and the robot's mark), then a delete button that shows on hover or focus */
 .chat-row { position: relative; display: flex; align-items: center; border-radius: var(--r-sm); }
@@ -359,10 +367,12 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .chat-del { width: 30px; height: 30px; opacity: 0; }
 .chat-row:hover .chat-del, .chat-del:focus-visible, .chat-row:has([aria-current="page"]) .chat-del { opacity: 1; }
 @media (hover: none) { .chat-del { opacity: 1; } }
-.chat-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.chat-head { display: flex; align-items: center; gap: 6px; min-height: 48px; padding: 6px 12px 6px 20px; border-bottom: 1px solid var(--line); }
+.chat-main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+/* The "+" beside the chat's name only on phones (RV10) */
+.chat-head .chat-new { display: none; }
+.chat-head { display: flex; align-items: center; gap: 6px; min-height: 48px; padding: 6px 12px 6px 8px; border-bottom: 1px solid var(--line); }
 .chat-head h2 { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-head .icon-btn { display: none; }
+#chatSideBtn[aria-expanded="true"] { color: var(--fg); }
 .chat-scroll { flex: 1; min-height: 0; overflow: auto; padding: 20px 16px; }
 .chat-msgs { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 .msg { max-width: 85%; padding: 10px 14px; border-radius: 12px; line-height: 1.55; min-width: 0; overflow-wrap: anywhere; }
@@ -409,10 +419,13 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .wave i:nth-child(5) { animation-delay: 0.48s; }
 @keyframes wave { 0%, 100% { height: 5px; } 50% { height: 18px; } }
 @media (max-width: 760px) {
-    .page-chat { grid-template-columns: minmax(0, 1fr); }
-    .chat-side { display: none; }
-    .chat-head { padding-left: 16px; }
-    .chat-head .icon-btn { display: inline-grid; }
+    /* A drawer over the chat, which keeps its full width underneath. It starts below the chat's header (48px), so
+       the button that opened it stays there to close it, like the burger menu below the top bar */
+    .page-chat, .page-chat[data-side="closed"] { grid-template-columns: minmax(0, 1fr); }
+    .side-scrim, .side-grip { top: 48px; }
+    .chat-side { position: absolute; z-index: 35; top: 48px; bottom: 0; left: 0; width: min(var(--side-w, 260px), calc(100% - 48px)); border-right: 1px solid var(--line-strong); box-shadow: 12px 0 32px var(--shadow); }
+    .side-grip { left: calc(min(var(--side-w, 260px), 100% - 48px) - 4px); }
+    .chat-head .chat-new { display: inline-grid; }
 }
 @media (max-width: 480px) {
     #chatSend span { display: none; }

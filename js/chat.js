@@ -321,12 +321,69 @@ function chatListHTML() {
     return html;
 }
 function renderChatLists() {
-    const html = chatListHTML();
-    for (const s of ["#chatSideList", "#menuChatList"]) {
-        const el = $(s);
-        if (el._html !== html) { el._html = html; el.innerHTML = html; }
-    }
+    const html = chatListHTML(), el = $("#chatSideList");
+    if (el._html !== html) { el._html = html; el.innerHTML = html; }
 }
+
+// ---- The chat list: a sidebar on every width (RV12, RQ4a–e, Kevin 21 Nov) ----
+// Its button sits at the left of the chat's header. On wide screens it is a column beside the conversation, open at
+// first; open or closed and its width are remembered in this browser (S.ui.chats, rsc.app.ui). On phones it is a
+// drawer over the chat, closed at every start, that closes again after picking a chat or tapping outside. The burger
+// menu has no chats (RV11); the "+" by the chat's name shows only on phones (RV10).
+let chatDrawer = false;
+const chatSideOpen = () => (phone.matches ? chatDrawer : S.ui.chats.open);
+function applyChatSide() {
+    const open = chatSideOpen(), page = $("#pageChat"), b = $("#chatSideBtn"), label = open ? "Hide the chat list" : "Show the chat list";
+    page.dataset.side = open ? "open" : "closed";
+    page.style.setProperty("--side-w", S.ui.chats.w + "px");
+    $("#chatSide").inert = !open;
+    $("#chatSideScrim").hidden = !(open && phone.matches);
+    b.setAttribute("aria-expanded", String(open));
+    b.setAttribute("aria-label", label);
+    b.title = label;
+    $("#chatSideGrip").setAttribute("aria-valuenow", String(S.ui.chats.w));
+}
+function setChatSide(open) {
+    if (phone.matches) chatDrawer = open;
+    else { S.ui.chats.open = open; saveUI(); }
+    applyChatSide();
+}
+// After picking a chat on a phone, the drawer gets out of the way
+const closeChatDrawer = () => { if (chatDrawer) { chatDrawer = false; applyChatSide(); } };
+function setChatSideWidth(w, save) {
+    S.ui.chats.w = Math.round(clamp(w, CHAT_SIDE.min, CHAT_SIDE.max));
+    applyChatSide();
+    if (save) saveUI();
+}
+phone.addEventListener("change", () => { chatDrawer = false; applyChatSide(); });
+// Drag its edge to resize it; double-click the edge for the usual width; the arrow keys work too
+const sideGrip = $("#chatSideGrip");
+sideGrip.setAttribute("aria-valuemin", String(CHAT_SIDE.min));
+sideGrip.setAttribute("aria-valuemax", String(CHAT_SIDE.max));
+sideGrip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const sx = e.clientX, sw = S.ui.chats.w;
+    sideGrip.setPointerCapture(e.pointerId);
+    const move = (ev) => setChatSideWidth(sw + (ev.clientX - sx), false);
+    const up = () => {
+        sideGrip.removeEventListener("pointermove", move);
+        sideGrip.removeEventListener("pointerup", up);
+        sideGrip.removeEventListener("pointercancel", up);
+        saveUI();
+    };
+    sideGrip.addEventListener("pointermove", move);
+    sideGrip.addEventListener("pointerup", up);
+    sideGrip.addEventListener("pointercancel", up);
+});
+sideGrip.addEventListener("dblclick", () => setChatSideWidth(CHAT_SIDE.def, true));
+sideGrip.addEventListener("keydown", (e) => {
+    const d = { ArrowLeft: -24, ArrowRight: 24 }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    setChatSideWidth(S.ui.chats.w + d, true);
+});
+applyChatSide();
 // Redraws the open chat. It stays scrolled to the bottom if it was there; keepPlace keeps what you were reading
 // when older messages are added above.
 function renderChat(opts = {}) {
@@ -500,9 +557,10 @@ async function resetPrompt(el) {
 }
 
 Object.assign(ACTIONS, {
-    openChat: { run: (id) => { endVoice(true); closeMenu(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
+    chatSide: { run: (arg) => setChatSide(arg === "close" ? false : !chatSideOpen()) },
+    openChat: { run: (id) => { endVoice(true); closeChatDrawer(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
     // "+" stays in this console until the first question makes the chat on the robot (C8, S3-06)
-    newChat: { verb: "chat.send", run: () => { endVoice(true); closeMenu(); showChat(null); $("#chatInput").focus(); } },
+    newChat: { verb: "chat.send", run: () => { endVoice(true); closeChatDrawer(); showChat(null); $("#chatInput").focus(); } },
     deleteChat: {
         verb: "chat.delete",
         run: (id) => {
