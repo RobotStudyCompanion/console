@@ -105,6 +105,15 @@ const CONTROLS = {
     // The system prompt is sent only with Save (js/chat.js), because each save changes the robot for everyone.
     "ui.theme": { apply: () => { saveUI(); applyTheme(); } },
     "settings.draft": { verb: "settings.set", off: () => !S.settings.known },
+    // Whether typed questions are answered aloud (D6); spoken ones always are. Refused: the switch goes back.
+    "settings.speakTyped": {
+        verb: "settings.set",
+        off: () => !S.settings.known || (!S.settings.hasSpeakTyped && "This robot's rsc-host can't speak answers yet"),
+        apply: () => {
+            const want = S.settings.speakTyped;
+            send("settings.set", { speak_typed: want }).then((a) => { if (!a?.ok) robotSet("settings.speakTyped", !want); });
+        },
+    },
     "settings.onboarding": { verb: "settings.set", off: () => !S.settings.known, apply: () => send("settings.set", { onboarding: S.settings.onboarding }) },
 };
 

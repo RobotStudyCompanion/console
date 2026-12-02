@@ -409,6 +409,7 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .composer:focus-within { border-color: var(--accent); }
 .composer-row { display: flex; align-items: flex-end; gap: 4px; }
 .composer .form-err { padding: 2px 6px 0; }
+.composer textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer textarea:disabled { cursor: not-allowed; }
 .composer textarea { flex: 1; min-width: 0; max-height: 140px; padding: 7px 6px; border: 0; background: transparent; resize: none; outline: none; font-family: var(--sans); font-size: 14px; }
 .files { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -432,7 +433,13 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 /* What the robot reads in this chat (FA2d) */
 .chat-pin { margin: 0; padding: 6px 16px; border-bottom: 1px solid var(--line); background: var(--accent-soft); color: var(--accent); font-size: 12.5px; overflow-wrap: anywhere; }
 .icon-btn.rec { background: var(--err); color: var(--on-err); }
-.listening { flex: 1; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 6px; color: var(--err); font-size: 14px; }
+/* What the robot is doing with a voice question (step 6), in place of the message box */
+.voice-state { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 6px; color: var(--accent); font-size: 14px; }
+.voice-state[data-state="listening"] { color: var(--err); }
+.voice-state[data-state="transcribing"] { color: var(--fg-dim); }
+.voice-state[data-state="transcribing"] .wave, .voice-state:not([data-state="transcribing"]) .dots { display: none; }
+.composer .chat-note { margin: 0; padding: 2px 6px 0; font-size: 12.5px; color: var(--fg-dim); }
+.composer .chat-note.form-err { color: var(--err); }
 .wave { display: inline-flex; align-items: center; gap: 3px; height: 18px; }
 .wave i { width: 3px; height: 6px; border-radius: 2px; background: currentColor; animation: wave 0.9s infinite ease-in-out; }
 .wave i:nth-child(2) { animation-delay: 0.12s; }

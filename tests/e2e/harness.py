@@ -8,13 +8,18 @@ CTL_DIR is how the test talks to it:
   host.pid      this process, so the test can kill it to check reconnecting (run.sh starts it again). Both
                 files above carry on across restarts: lines injected before a restart aren't sent again
   answer_vol    if it exists, the screen answers `vol?` with `vol:   NN`, like firmware that can show host state
+  mic           what the microphone hears while it is open: "quiet" (default, room noise), "talk" (a voice from 0.6 s on,
+                for as long as it is open) or "question" (a voice from 0.6 to 1.6 s, then quiet)
   power         "allow" (default), "refuse" (power status says no), or "fail" (the request is scheduled,
                 then the system refuses it after all). The machine's own power is never touched: the fake
                 backend's FakePower only logs.
 """
 import asyncio
 import inspect
+import math
 import os
+import random
+import struct
 import sys
 
 host_dir, ctl = sys.argv[1], sys.argv[2]
@@ -64,6 +69,32 @@ async def write_line(self, line):
 
 fake.FakeSerial.__init__ = init
 fake.FakeSerial.write_line = write_line
+
+
+# ---- The microphone ----
+# Real frames in real time while a capture is open (step 6): 20 ms of 48 kHz mono, as the voice code records
+RATE, FRAME = 48000, 960
+TONE = struct.pack(f"<{FRAME}h", *(int(5000 * math.sin(2 * math.pi * 250 * i / RATE)) for i in range(FRAME)))
+ROOM = struct.pack(f"<{FRAME}h", *(random.Random(6).randint(-60, 60) for _ in range(FRAME)))
+orig_capture = fake.FakeAudio.start_capture
+
+
+async def start_capture(self, callback):
+    await orig_capture(self, callback)
+
+    async def hear():
+        mode, n, loop = ctl_file("mic") or "quiet", 0, asyncio.get_running_loop()
+        began = loop.time()
+        while self._capture_callback is callback:
+            at = n * FRAME / RATE
+            voice = at >= 0.6 and (mode == "talk" or (mode == "question" and at < 1.6))
+            self.emit_capture(TONE if voice else ROOM)
+            n += 1
+            await asyncio.sleep(max(0, began + n * FRAME / RATE - loop.time()))
+    asyncio.get_running_loop().create_task(hear())
+
+
+fake.FakeAudio.start_capture = start_capture
 
 
 # ---- Power ----

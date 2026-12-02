@@ -23,7 +23,6 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (chatVoice) { endVoice(true); return; }
     if ($("#presetPop") && !$("#presetPop").hidden) { setPresetMenu(false); $("#presetBtn").focus(); return; }
     if (chatDrawer) { closeChatDrawer(); $("#chatSideBtn").focus(); return; }
     if (!$("#menu").hidden) { closeMenu(); $("#burger").focus(); return; }

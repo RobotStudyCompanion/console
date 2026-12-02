@@ -6,7 +6,7 @@
 #   tests/e2e/run.sh                 # host from ../host, ports 8798 (robot), 8124 (console), 8797 (fake Ollama)
 #   SHOTS=/some/dir tests/e2e/run.sh # also save screenshots there
 #
-# Settings (environment): HOST_DIR, PYTHON (needs the host's packages), ROBOT_PORT, CONSOLE_PORT, OLLAMA_PORT, CHROME.
+# Settings (environment): HOST_DIR, PYTHON (needs the host's packages), ROBOT_PORT, CONSOLE_PORT, OLLAMA_PORT, STT_PORT, TTS_PORT, CHROME.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -15,11 +15,14 @@ HOST_DIR="${HOST_DIR:-$(cd "$CONSOLE_DIR/../host" && pwd)}"
 ROBOT_PORT="${ROBOT_PORT:-8798}"
 CONSOLE_PORT="${CONSOLE_PORT:-8124}"
 OLLAMA_PORT="${OLLAMA_PORT:-8797}"
+STT_PORT="${STT_PORT:-8796}"
+TTS_PORT="${TTS_PORT:-8795}"
 if [ -z "${PYTHON:-}" ]; then
-    if [ -x "$HOME/reachy-env/bin/python" ]; then PYTHON="$HOME/reachy-env/bin/python"; else PYTHON=python3; fi
+    # The host's own packages (its .venv has wyoming, which its voice code needs since step 6)
+    if [ -x "$HOST_DIR/.venv/bin/python" ]; then PYTHON="$HOST_DIR/.venv/bin/python"; elif [ -x "$HOME/reachy-env/bin/python" ]; then PYTHON="$HOME/reachy-env/bin/python"; else PYTHON=python3; fi
 fi
 
-for port in "$ROBOT_PORT" "$CONSOLE_PORT" "$OLLAMA_PORT"; do
+for port in "$ROBOT_PORT" "$CONSOLE_PORT" "$OLLAMA_PORT" "$STT_PORT" "$TTS_PORT"; do
     if ss -ltn | grep -q ":$port "; then echo "port $port is already in use" >&2; exit 2; fi
 done
 
@@ -43,11 +46,16 @@ trap cleanup EXIT
 touch "$RUN/ctl/ollama_requests.jsonl"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$HERE/ollama.py" "$HOST_DIR" "$RUN/ctl/ollama_requests.jsonl" --port "$OLLAMA_PORT" --control "$RUN/ctl/ollama.json" > "$RUN/ollama.log" 2>&1 &
 pids+=($!)
+# The host's fake speech services (step 6); e2e.js changes them through ctl/wyoming.json
+echo '{}' > "$RUN/ctl/wyoming.json"
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$HOST_DIR/tests/fake_wyoming.py" --stt-port "$STT_PORT" --tts-port "$TTS_PORT" --control "$RUN/ctl/wyoming.json" > "$RUN/wyoming.log" 2>&1 &
+pids+=($!)
 # The host. When e2e.js kills it (to check reconnecting), it starts again at once, or once ctl/hold is removed.
 # It keeps its state folder, so its chats survive, as on the robot.
 (cd "$HOST_DIR" && while :; do
     while [ -e "$RUN/ctl/hold" ]; do sleep 0.2; done
     RSC_HOST_TOKEN=dev RSC_HOST_ADVERTISE=false RSC_HOST_BACKEND=fake RSC_HOST_PORT="$ROBOT_PORT" \
+        RSC_HOST_STT_URI="tcp://127.0.0.1:$STT_PORT" RSC_HOST_TTS_URI="tcp://127.0.0.1:$TTS_PORT" \
         RSC_HOST_OLLAMA_URL="http://127.0.0.1:$OLLAMA_PORT" RSC_HOST_STATE_DIR="$RUN/state" PYTHONDONTWRITEBYTECODE=1 \
         "$PYTHON" "$HERE/harness.py" "$HOST_DIR" "$RUN/ctl" >> "$RUN/host.log" 2>&1 &
     echo $! > "$RUN/ctl/host.pid"
@@ -62,7 +70,7 @@ h.test(HandlerClass=h.SimpleHTTPRequestHandler, port=int(sys.argv[1]), bind='127
 pids+=($!)
 
 for _ in $(seq 75); do
-    if ss -ltn | grep -q ":$ROBOT_PORT " && ss -ltn | grep -q ":$CONSOLE_PORT " && ss -ltn | grep -q ":$OLLAMA_PORT "; then break; fi
+    if ss -ltn | grep -q ":$ROBOT_PORT " && ss -ltn | grep -q ":$CONSOLE_PORT " && ss -ltn | grep -q ":$OLLAMA_PORT " && ss -ltn | grep -q ":$STT_PORT " && ss -ltn | grep -q ":$TTS_PORT "; then break; fi
     sleep 0.2
 done
 if ! ss -ltn | grep -q ":$ROBOT_PORT "; then echo "the fake robot didn't start:" >&2; tail -20 "$RUN/host.log" >&2; exit 2; fi

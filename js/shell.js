@@ -6,7 +6,6 @@ const TITLES = { console: "Console", chat: "Chat", settings: "Settings" };
 function go(view) {
     if (!["connect", "console", "chat", "settings"].includes(view)) view = "connect";
     if (view !== "connect" && !C.connected && !C.reconnecting) view = "connect";
-    if (view !== "chat") endVoice(true);
     S.view = view;
     document.body.dataset.view = view;
     $("#viewConnect").hidden = view !== "connect";

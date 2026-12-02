@@ -132,13 +132,14 @@
                         <p class="chat-pin" id="chatPin" role="status" hidden></p>
                         <div class="chat-scroll" id="chatScroll"><div class="chat-msgs" id="chatMsgs" aria-live="polite"></div></div>
                         <form class="composer" id="composer">
+                            <p class="chat-note" id="chatNote" role="status" hidden></p>
                             <p class="form-err" id="chatErr" role="alert" hidden></p>
                             <div class="files" id="fileChips" hidden></div>
                             <div class="composer-row">
                                 <button type="button" class="icon-btn" data-act="attach" aria-label="Attach files" title="Attach files" hidden><svg class="ic"><use href="#i-clip"/></svg></button>
                                 <input type="file" id="fileInput" multiple hidden>
                                 <textarea id="chatInput" rows="1" maxlength="2000" placeholder="Ask your study companion…" aria-label="Message"></textarea>
-                                <div class="listening" id="listening" role="status" hidden><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span>Listening. Speak to the robot.</span></div>
+                                <div class="voice-state" id="voiceState" role="status" hidden><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="voiceText"></span></div>
                                 <button type="button" class="icon-btn" id="micBtn" data-act="voice" aria-pressed="false" aria-label="Talk to the robot" title="Talk to the robot" hidden><svg class="ic"><use href="#i-mic"/></svg></button>
                                 <button type="submit" class="btn primary" id="chatSend"><svg class="ic"><use href="#i-send"/></svg><span>Send</span></button>
                             </div>
@@ -173,6 +174,8 @@
                                 <button type="button" class="btn" data-act="resetPrompt">Reset to default</button>
                             </div>
                             <p class="hint">Saving changes how the robot answers, for everyone.</p>
+                            <label class="switch-row" for="setSpeakTyped" data-field="settings.speakTyped"><span>Speak answers to typed questions</span><input type="checkbox" role="switch" id="setSpeakTyped" data-k="settings.speakTyped"><span class="switch" aria-hidden="true"></span></label>
+                            <p class="hint">Spoken questions are answered aloud unless the speaker is muted.</p>
                             <label class="switch-row" for="setOnboarding" data-field="settings.onboarding"><span>Show the welcome (onboarding) on first start</span><input type="checkbox" role="switch" id="setOnboarding" data-k="settings.onboarding"><span class="switch" aria-hidden="true"></span></label>
                         </section>
                         <section class="card" aria-labelledby="setResearchH">
