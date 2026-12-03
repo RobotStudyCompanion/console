@@ -22,6 +22,7 @@
 <script defer src="js/connection.js"></script>
 <script defer src="js/sync.js"></script>
 <script defer src="js/routine.js"></script>
+<script defer src="js/welcome.js"></script>
 <script defer src="js/controls.js"></script>
 <script defer src="js/panels.js"></script>
 <script defer src="js/commands.js"></script>
@@ -111,6 +112,10 @@
                 <button type="button" class="btn stop" id="stopAll" data-act="stopAll" aria-label="Stop all" title="Stop the flippers"><svg class="ic"><use href="#i-stop"/></svg><span>Stop all</span></button>
             </header>
             <div class="reconnect-bar" id="reconnectBar" role="status" hidden><i class="spin" aria-hidden="true"></i><span>Reconnecting…</span></div>
+            <div class="welcome-bar" id="welcomeBar" hidden>
+                <span id="welcomeText" role="status"></span><span class="welcome-marks" id="welcomeMarks" aria-hidden="true"></span>
+                <button type="button" class="btn" id="welcomeBarSkip" data-act="welcomeSkip" hidden>Skip</button>
+            </div>
 
             <div class="workspace">
                 <main class="page" id="pageConsole" aria-labelledby="tbTitle">
@@ -178,7 +183,7 @@
                             <p class="hint">Saving changes how the robot answers, for everyone.</p>
                             <label class="switch-row" for="setSpeakTyped" data-field="settings.speakTyped"><span>Speak answers to typed questions</span><input type="checkbox" role="switch" id="setSpeakTyped" data-k="settings.speakTyped"><span class="switch" aria-hidden="true"></span></label>
                             <p class="hint">Spoken questions are answered aloud unless the speaker is muted.</p>
-                            <label class="switch-row" for="setOnboarding" data-field="settings.onboarding"><span>Show the welcome (onboarding) on first start</span><input type="checkbox" role="switch" id="setOnboarding" data-k="settings.onboarding"><span class="switch" aria-hidden="true"></span></label>
+                            <label class="switch-row" for="setOnboarding" data-field="settings.onboarding"><span>Offer the welcome at the next connection</span><input type="checkbox" role="switch" id="setOnboarding" data-k="settings.onboarding"><span class="switch" aria-hidden="true"></span></label>
                         </section>
                         <section class="card" aria-labelledby="setResearchH">
                             <h2 id="setResearchH">Research</h2>
@@ -259,6 +264,21 @@
         <button type="button" class="menu-item danger-t" data-act="disconnect"><svg class="ic"><use href="#i-unplug"/></svg>Disconnect</button>
     </div>
 </nav>
+
+<div class="modal-bg" id="welcomeBg" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="welcomeH">
+        <div class="modal-head">
+            <h2 id="welcomeH">Welcome to your Robot Study Companion</h2>
+            <button type="button" class="icon-btn" data-act="welcomeSkip" aria-label="Skip the welcome" title="Skip the welcome"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <p class="dim">The robot can show you around. It will take a few minutes.</p>
+        <p class="form-err" id="welcomeErr" role="alert" hidden></p>
+        <div class="row">
+            <button type="button" class="btn primary" id="welcomeStart" data-act="welcomeStart">Start</button>
+            <button type="button" class="btn" data-act="welcomeSkip">Skip</button>
+        </div>
+    </div>
+</div>
 
 <div class="modal-bg" id="powerBg" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="powerH">

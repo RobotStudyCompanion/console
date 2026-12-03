@@ -8,8 +8,9 @@ research mode, a failing model, and reconnecting after the host restarts; since 
 `.md` and a `.png`, what the model is sent, the pin, download, delete, the 20 MB limit), the Research section in
 Settings and the export zip; since step 6 voice (the talk button, Spoken questions, Speaking and Stop, a muted mic,
 nothing heard, services down), and since step 7 the waiting routine (the lock and its line, THINKING, the rainbow, what
-comes back afterwards, tabs that connect or leave mid-wait, older hosts), and one tab with a simulated robot for what is hard to cause for real. Up to four tabs are open at once,
-two of them with empty browser storage. It takes about five minutes.
+comes back afterwards, tabs that connect or leave mid-wait, older hosts), and since step 8 the welcome (the
+window, the step bar, the lock, start to finish in two tabs, skipping, cancelling, the time limits), and one tab with a simulated robot for what is hard to cause for real. Up to four tabs are open at once,
+two of them with empty browser storage. It takes about seven minutes.
 
 ```sh
 tests/e2e/run.sh
@@ -21,7 +22,8 @@ It prints one line per check and ends with `N of N checks pass`; the exit code i
 
 - **The host** checked out next to this repo, at `../host`, on the branch to test (or set `HOST_DIR`). Since step 3
   that's a host with chat (branch `chat`), including `tests/fake_ollama.py`; since step 4 a host with files
-  (branch `files`); since step 6 a host with voice (branch `voice-chat`), including `tests/fake_wyoming.py`; since step 7 a host with the waiting routine (branch `step-7-routines`).
+  (branch `files`); since step 6 a host with voice (branch `voice-chat`), including `tests/fake_wyoming.py`; since step 7 a host with the waiting routine (branch `step-7-routines`); since step 8 a host with the welcome
+  (branch `step-8-onboarding`).
 - **Python with the host's packages** (`../host/.venv/bin/python` if it exists, else `~/reachy-env/bin/python`, else `python3`; or set `PYTHON`).
 - **Puppeteer**, installed globally: `npm install -g puppeteer` (Apache-2.0). Nothing is added to this repo.
   It uses Puppeteer's own browser; set `CHROME` to use another.
@@ -46,6 +48,6 @@ It prints one line per check and ends with `N of N checks pass`; the exit code i
   can drive it through files in a control folder: lines to send as if the screen sent them, every line the
   host writes to the screen, whether the screen answers like new firmware, and whether a shutdown is allowed,
   refused, or fails after it was scheduled. The machine's own power is never touched.
-- `harness.py` also answers `show:` as the new firmware does, and `ctl/waiting.json` sets the waiting routine's times
+- `harness.py` also answers `show:` as the new firmware does, `ctl/welcome.json` sets the welcome's times, and `ctl/waiting.json` sets the waiting routine's times
   and which actions it plays.
 - `e2e.js` drives the tabs and checks what each shows, what each sends, and what reaches the screen.

@@ -174,6 +174,16 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .reconnect-bar[hidden] { display: none; }
 .shell:has(.reconnect-bar:not([hidden])) .workspace { opacity: 0.55; }
 
+/* The welcome's steps (step 8), above the chat and the Console page */
+.welcome-bar { display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: var(--accent-soft); color: var(--accent); font-size: 13.5px; font-weight: 600; border-bottom: 1px solid var(--line); }
+.welcome-bar[hidden], body[data-view="settings"] .welcome-bar { display: none; }
+#welcomeText { white-space: nowrap; }
+.welcome-marks { display: flex; gap: 4px; }
+.welcome-marks i { width: 28px; height: 4px; border-radius: 2px; background: var(--line-strong); }
+.welcome-marks i.on { background: var(--accent); }
+.welcome-bar .btn { margin-left: auto; color: var(--accent); }
+@media (max-width: 520px) { .welcome-bar { gap: 8px; } .welcome-marks i { width: 10px; } }
+
 /* ---- Menu: side sheet from the left, below the top bar so the menu button stays reachable ---- */
 .menu-backdrop { position: fixed; inset: var(--menu-top, 0px) 0 0 0; z-index: 44; background: var(--scrim); }
 .menu { position: fixed; z-index: 45; top: var(--menu-top, 0px); left: 0; bottom: 0; width: min(300px, 86vw); display: flex; flex-direction: column; gap: 2px; padding: 12px 10px calc(16px + env(safe-area-inset-bottom, 0px)); overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); box-shadow: 12px 0 32px var(--shadow); }
@@ -342,6 +352,8 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .part .hl { fill: transparent; stroke: transparent; stroke-width: 1.5; stroke-dasharray: 4 3; }
 .part:hover .hl, .part:focus-visible .hl { stroke: var(--fg-dim); }
 .part.is-sel .hl { stroke: var(--accent); stroke-width: 2; stroke-dasharray: none; }
+/* The welcome's step 4: choose a face here (S8-34) */
+.part.is-smile .hl { stroke: var(--led-on); stroke-width: 2; stroke-dasharray: none; }
 .card { padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); display: flex; flex-direction: column; gap: 14px; }
 .card-head { display: flex; align-items: center; gap: 10px; }
 .card-head h2 { margin: 0 auto 0 0; font-size: 17px; font-weight: 650; }
@@ -372,6 +384,7 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .chat-row { position: relative; display: flex; align-items: center; border-radius: var(--r-sm); }
 .chat-row:hover, .chat-row:has([aria-current="page"]) { background: var(--panel-hi); }
 .chat-item { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 7px 4px 7px 10px; border: 0; border-radius: var(--r-sm); background: transparent; cursor: pointer; text-align: left; font-size: 13.5px; }
+.chat-item:disabled { opacity: 0.45; cursor: not-allowed; }
 .chat-item .ct { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-item[aria-current="page"] { font-weight: 600; }
 .robot-mark { flex: none; padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 10.5px; font-weight: 600; line-height: 17px; }
@@ -519,6 +532,9 @@ body[data-log="closed"] .log, body[data-view="settings"] .log { display: none; }
 /* ---- Modals ---- */
 .modal-bg { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 16px; background: var(--scrim); }
 .modal { width: min(420px, 100%); max-height: 86vh; overflow: auto; display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); box-shadow: 0 20px 48px var(--shadow); }
+.modal-head { display: flex; align-items: flex-start; gap: 8px; }
+.modal-head h2 { flex: 1; }
+.modal-head .icon-btn { margin: -8px -8px 0 0; }
 .modal h2 { margin: 0; font-size: 17px; }
 .modal p { margin: 0; }
 @media (prefers-reduced-motion: reduce) {

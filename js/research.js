@@ -24,6 +24,7 @@ async function setResearch(args, errId) {
     const a = await send("research.set", args);
     if (a?.ok) { if (a.result) applyResearch(a.result); return true; }
     researchError(errId, !a ? "Not changed: the connection to the robot closed."
+        : a.code === "PERIPHERAL_BUSY" && welcoming() ? robotSays(a)
         : a.code === "PERIPHERAL_BUSY" ? "Not changed: the robot is answering. Try again when it's done."
         : `Not changed: ${a.message || a.code}`);
     const r = await send("research.status", {}, { quiet: true });

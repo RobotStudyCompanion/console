@@ -35,7 +35,7 @@ async function syncFromRobot() {
     }
     if (supports("settings.get")) {
         const g = await send("settings.get");
-        if (g?.ok && g.result) applySettings(g.result);
+        if (g?.ok && g.result) { applySettings(g.result); offerWelcome(); }
     }
     if (supports("research.status")) {
         const r = await send("research.status");
@@ -150,6 +150,8 @@ function applySettings(d) {
     if (typeof d.speak_typed === "boolean") { st.speakTyped = d.speak_typed; st.hasSpeakTyped = true; }
     if (!edited) st.draft = st.prompt || st.defaultPrompt;
     st.known = true;
+    // Started and finished, or skipped, in another console
+    if (!st.onboarding) closeWelcome();
     render();
 }
 // Research mode (research.status, research.changed) and its label in the top bar (L6, S3-52)
@@ -220,11 +222,13 @@ const ON_EVENT = {
     "settings.changed": applySettings,
     "research.changed": applyResearch,
     "routine.started": (d) => routineStarted(d),
+    "routine.step": (d) => routineStep(d),
     "routine.done": () => routineDone(),
     // The chat's events (js/chat.js)
     "chat.turn": (d) => chatTurn(d),
     "chat.delta": (d) => chatDelta(d),
     "chat.done": (d) => chatDone(d),
+    "chat.said": (d) => chatSaid(d),
     "chat.updated": (d) => chatUpdated(d),
     "chat.active": (d) => setActive(d.conversation_id ?? null),
     "chat.file.deleted": (d) => fileDeleted(d),

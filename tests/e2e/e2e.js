@@ -27,6 +27,8 @@ const SPOKEN = "What is photosynthesis?";
 const setMic = (mode) => fs.writeFileSync(path.join(CTL, "mic"), mode);
 // The waiting routine's times and actions from its next run on (harness.py)
 const setWaiting = (settings) => fs.writeFileSync(path.join(CTL, "waiting.json"), JSON.stringify(settings));
+// The welcome's times from its next run on (harness.py)
+const setWelcome = (settings) => fs.writeFileSync(path.join(CTL, "welcome.json"), JSON.stringify(settings));
 // Every question the robot sent the fake Ollama, oldest first (tests/e2e/ollama.py writes them)
 const ollamaRequests = () => fs.readFileSync(path.join(CTL, "ollama_requests.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 // Kills the fake robot's host; run.sh starts it again at once, or after `downMs` (ctl/hold)
@@ -60,15 +62,17 @@ const hook = () => {
     window.WebSocket = class extends WS { constructor(url, protocols) {
         super(url, protocols);
         window.__sockets.push(String(url));
-        // A tab with __oldHost set sees a host from before step 7 (__oldHost "step1": also without robot.stop_all)
+        // A tab with __oldHost set sees a host from before step 8 ("step7": only without the welcome), before step 7
+        // ("step6"), or before that ("step1": also without robot.stop_all)
         if (!window.__oldHost) return;
         let handler = null;
         Object.defineProperty(this, "onmessage", { get: () => handler, set: (f) => { handler = f; } });
         this.addEventListener("message", (e) => {
             if (typeof e.data !== "string") { handler?.(e); return; }
             const m = JSON.parse(e.data);
-            if (m.topic?.startsWith("routine.")) m.topic = "unknown";
-            if (m.result?.verbs) m.result.verbs = m.result.verbs.filter((v) => v !== "routine.status" && !(window.__oldHost === "step1" && v === "robot.stop_all"));
+            const before7 = window.__oldHost !== "step7";
+            if (before7 && m.topic?.startsWith("routine.")) m.topic = "unknown";
+            if (m.result?.verbs) m.result.verbs = m.result.verbs.filter((v) => !["routine.run", "routine.skip"].includes(v) && !(before7 && v === "routine.status") && !(window.__oldHost === "step1" && v === "robot.stop_all"));
             handler?.({ data: JSON.stringify(m) });
         });
     } };
@@ -146,7 +150,8 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
 (async () => {
     const browser = await puppeteer.launch({ headless: true, args: ["--no-sandbox"], ...(CHROME ? { executablePath: CHROME } : {}) });
     const errors = [];
-    async function open(ctx, name, before) {
+    // keepWindow: leave the welcome's window open. Elsewhere it is closed as a click outside would, and stays offered.
+    async function open(ctx, name, before, keepWindow) {
         const p = await (ctx || browser).newPage();
         p.on("pageerror", (e) => errors.push(`${name}: ${e.message}`));
         await p.setViewport({ width: 1280, height: 860 });
@@ -155,7 +160,9 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
         await p.goto(CONSOLE_URL, { waitUntil: "load" });
         await p.evaluate((port) => { cfHost.value = "127.0.0.1"; cfPort.value = port; cfToken.value = "dev"; cfSubmit.click(); }, ROBOT_PORT);
         await p.waitForFunction(() => S.robot.status === true, { timeout: 8000 });
+        await until(p, () => S.settings.known, 4000);
         await sleep(300);
+        if (!keepWindow) await p.evaluate(() => { document.querySelector("#welcomeBg").hidden = true; });
         await p.evaluate(() => document.querySelector('[data-act="sel:face"]').click());
         return p;
     }
@@ -188,10 +195,13 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     // Connects a tab that is on the Connect page, as a person would
     // (tried again until the host answers, after a restart). Polled on a timer: a tab in the background gets no
     // animation frames, which waitForFunction uses by default.
-    async function reconnectTab(p) {
+    async function reconnectTab(p, keepWindow) {
         for (let i = 0; i < 15; i++) {
             await p.evaluate((port) => { S.robot.status = false; cfHost.value = "127.0.0.1"; cfPort.value = port; cfToken.value = "dev"; cfSubmit.click(); }, ROBOT_PORT);
-            if (await until(p, () => C.connected && S.robot.status === true && S.chat.known, 2000)) return;
+            if (await until(p, () => C.connected && S.robot.status === true && S.chat.known, 2000)) {
+                if (!keepWindow) await p.evaluate(() => { document.querySelector("#welcomeBg").hidden = true; });
+                return;
+            }
         }
         throw new Error("couldn't reconnect a tab");
     }
@@ -1528,6 +1538,345 @@ print(json.dumps(out))`, zpath], { encoding: "utf8" }));
     await sleep(300);
     newLines();
 
+    // ---- The welcome (step 8) ----
+    // What a tab shows of it: the window, the bar, the page, the lock, the composer and the chats
+    const wel = (p) => p.evaluate(() => {
+        drawRobot();
+        const shown = (s) => { const e = document.querySelector(s); return !!e && !e.hidden && getComputedStyle(e).display !== "none"; };
+        const text = (s) => (shown(s) ? document.querySelector(s).textContent.trim() : "");
+        const row = (id) => document.querySelector(`[data-act="openChat:${id}"]`);
+        const others = S.chat.list.filter((x) => x.id !== S.chat.openId).map((x) => row(x.id)).filter(Boolean);
+        return { window: shown("#welcomeBg"), err: text("#welcomeErr"), bar: shown("#welcomeBar") ? document.querySelector("#welcomeText").textContent : "", marks: document.querySelectorAll("#welcomeMarks .on").length + "/" + document.querySelectorAll("#welcomeMarks i").length,
+            skip: shown("#welcomeBar") && shown("#welcomeBarSkip"), page: S.view, sel: S.ui.sel, step: S.routine?.step ?? null, name: S.routine?.name ?? null, line: document.querySelector("#routineLine").textContent.trim(),
+            state: S.chat.state, voice: text("#voiceState"), box: !document.querySelector("#chatInput").hidden, send: document.querySelector("#chatSend").textContent.trim(), sendOff: document.querySelector("#chatSend").disabled, micOff: document.querySelector("#micBtn").disabled,
+            title: document.querySelector("#chatTitle").textContent, openId: S.chat.openId, activeId: S.chat.activeId, ais: [...document.querySelectorAll("#chatMsgs .msg.ai")].map((e) => e.textContent.trim()),
+            newOff: [...document.querySelectorAll('[data-act="newChat"]')].every((b) => b.disabled), newTip: document.querySelector('[data-act="newChat"]').title, othersOff: others.length ? others.every((b) => b.disabled) : null, othersOn: others.every((b) => !b.disabled),
+            yellow: !!document.querySelector("#consoleRoot .part.is-smile"), onboarding: S.settings.onboarding, chatErr: text("#chatErr"), label: document.querySelector("#rbEyes text")?.textContent || "", mood: S.face.mood };
+    });
+    const bothWel = () => Promise.all([A, B].map(wel));
+    const atStep = (p, n, ms = 20000) => until(p, (n) => S.routine?.name === "onboarding" && S.routine.step === n, ms, n);
+    const bothStep = async (n, ms) => (await Promise.all([A, B].map((p) => atStep(p, n, ms)))).every(Boolean);
+    const welOver = async (ps = [A, B], ms = 15000) => (await Promise.all(ps.map((p) => until(p, () => !S.routine && S.chat.state === "idle", ms)))).every(Boolean);
+    const offer = (on = true) => B.evaluate((on) => send("settings.set", { onboarding: on }), on);
+    // Connects tab p again, as a person would, and waits for the whole first read
+    const freshly = async (p) => { await p.evaluate(() => { if (C.connected) disconnect(); }); await until(p, () => S.view === "connect", 4000); await reconnectTab(p, true); await sleep(400); };
+    const isWindow = (p, on = true, ms = 4000) => until(p, (on) => !document.querySelector("#welcomeBg").hidden === on, ms, on);
+    const startBy = async (p) => { await offer(); await sleep(200); await freshly(p); await isWindow(p); await clickSel(p, "#welcomeStart"); return atStep(p, 1, 5000); };
+    const cleared = (ls) => ls.every((w) => !w.bar && !w.skip && !w.line && w.name === null && !w.yellow && !w.newOff && w.othersOn);
+    const LINES = ["Hi, I am RSC, your Robot Study Companion.", "I can answer questions, explain topics and read text files you give me. I am a machine, which means I can be slow or wrong.",
+        "I work without the internet. Our chats are saved automatically for next time.", "If you think I'm wrong, just tell me, and I'll try again.", "This is my light.", "And these are my flippers.",
+        "Ask me anything. Type it, or press my button and speak.", "Now try to make me smile. Choose a happy face for my screen.", "You are all ready. Happy studying!"];
+    const WLOCK = "The robot is welcoming a new user. Its controls are locked until the welcome ends.", WSMILE = "Choose a happy face. The other controls are locked until the welcome ends.";
+    const QUICK = { first_question_s: 180, smile_s: 120, read_s: 0.5, read_char_s: 0, ring_colour_s: 0.5 };
+    setVoice({ tts: { seconds: 0.5 } });
+    setOllama({ mode: "normal", first_delay: 0 });
+    setWelcome(QUICK);
+    await A.evaluate(() => send("research.set", { waiting: true }));
+    inject("host_face:NEUTRAL");
+    // An older chat, so there is another one to grey out
+    await Promise.all([A, B].map((p) => p.evaluate(() => { showChat(null); })));
+    await ask(A, "A question from before the welcome");
+    await until(A, () => answering(), 4000);
+    await bothIdle(10000);
+    const oldChat = (await wel(A)).openId;
+    await Promise.all([A, B].map((p) => p.evaluate(() => go("console"))));
+
+    // The window
+    await offer();
+    await sleep(500);
+    let [wa, wb] = await bothWel();
+    check("welcome: turning the Settings switch on shows no window in open consoles (S8-10)", !wa.window && !wb.window && wa.onboarding && wb.onboarding, J([wa.window, wb.window]));
+    check("welcome: the Settings switch says what it does", (await A.evaluate(() => document.querySelector('label[for="setOnboarding"]').textContent.trim())) === "Offer the welcome at the next connection");
+    await freshly(A);
+    await freshly(B);
+    [wa, wb] = await bothWel();
+    const words = await A.evaluate(() => [document.querySelector("#welcomeH").textContent, document.querySelector("#welcomeBg p.dim").textContent, ...[...document.querySelectorAll("#welcomeBg .row button")].map((b) => b.textContent)]);
+    check("welcome: the window opens at the next connection, with its words, and Start has the focus", wa.window && wb.window && J(words) === J(["Welcome to your Robot Study Companion", "The robot can show you around. It will take a few minutes.", "Start", "Skip"]), J({ words, w: [wa.window, wb.window] }));
+    await A.bringToFront();
+    await shot(A, "welcome-window");
+    await clearSent(A); await clearSent(B);
+    await A.evaluate(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await B.evaluate(() => document.querySelector("#welcomeBg").click());
+    await sleep(400);
+    [wa, wb] = await bothWel();
+    check("welcome: Escape and a click outside only close the window; nothing is sent (S8-51)", !wa.window && !wb.window && wa.onboarding && wb.onboarding && ![...await sentBy(A), ...await sentBy(B)].some((s) => /^routine\./.test(s.verb)), J([wa.window, wb.window]));
+    await freshly(A); await freshly(B);
+    check("welcome: …and it comes back at the next connection", await isWindow(A) && await isWindow(B));
+    await clearSent(A);
+    await A.evaluate(() => document.querySelector('#welcomeBg .icon-btn').click());
+    const xGone = await isWindow(A, false) && await isWindow(B, false);
+    [wa, wb] = await bothWel();
+    check("welcome: the x skips: the robot counts as onboarded, and B's window goes too (S8-51)", xGone && !wa.onboarding && !wb.onboarding && J(await sentBy(A)).includes("routine.skip"), J({ xGone, wa: wa.onboarding }));
+    await freshly(A);
+    check("welcome: no window once the robot is onboarded", !(await wel(A)).window);
+    await offer();
+    await sleep(200);
+    await freshly(A);
+    await isWindow(A);
+    await A.evaluate(() => document.querySelector('#welcomeBg .row [data-act="welcomeSkip"]').click());
+    check("welcome: Skip in the window does the same", await isWindow(A, false) && await until(B, () => !S.settings.onboarding, 3000));
+
+    // The robot refuses Start: it is answering
+    await offer();
+    await sleep(200);
+    setOllama({ mode: "stall" });
+    await ask(B, "Busy while the window is open");
+    await until(B, () => S.chat.state === "thinking", 4000);
+    await freshly(A);
+    await isWindow(A);
+    await clickSel(A, "#welcomeStart");
+    const startRefused = await until(A, () => !document.querySelector("#welcomeErr").hidden, 4000);
+    wa = await wel(A);
+    check("welcome: a refused Start leaves the window open with the robot's reason in red (S8-50)", startRefused && wa.window && wa.err === "The robot is answering." && wa.page === "console" && await A.evaluate(() => !document.querySelector("#welcomeStart").disabled), J(wa));
+    await A.bringToFront();
+    await shot(A, "welcome-refused");
+    await B.evaluate(() => send("chat.stop", {}, { urgent: true }));
+    await bothIdle(6000);
+    await A.evaluate(() => disconnect());
+    check("welcome: …and a closed connection closes the window", await isWindow(A, false));
+
+    // ---- From start to finish, in two tabs ----
+    setOllama({ mode: "normal", first_delay: 1 });
+    await freshly(A); await freshly(B);
+    await Promise.all([isWindow(A), isWindow(B)]);
+    await B.evaluate((id) => { showChat(id); }, oldChat);
+    await clickSel(A, "#welcomeStart");
+    const s1 = await bothStep(1, 5000);
+    await until(A, () => S.view === "chat" && document.querySelectorAll("#chatMsgs .msg.ai").length >= 1, 3000);
+    [wa, wb] = await bothWel();
+    check("welcome: Start: both windows go; A is on the Welcome chat, B stays on its page", s1 && !wa.window && !wb.window && wa.page === "chat" && wa.title === "Welcome" && wb.page === "console", J({ s1, wa, wb }));
+    check("welcome: both have the bar; only A has Skip", wa.bar === "Welcome: step 1 of 5" && wb.bar === wa.bar && wa.marks === "1/5" && wa.skip && !wb.skip, J([wa.bar, wa.marks, wa.skip, wb.bar, wb.skip]));
+    check("welcome: \"Welcoming a new user\" is in place of the message box in both; Send stays, disabled, and there is no Stop", [wa, wb].every((w) => w.state === "welcome" && w.voice === "Welcoming a new user" && !w.box && w.send === "Send" && w.sendOff && w.micOff), J([wa, wb]));
+    check("welcome: the greeting is in the chat before anything else", wa.ais[0] === LINES[0], J(wa.ais));
+    check("welcome: A's other chats and New chat are greyed with the reason; B's are free (S8-45, S8-56)", wa.newOff && wa.newTip === "The robot is welcoming a new user." && wa.othersOff === true && !wb.newOff && wb.othersOn, J([wa.newOff, wa.newTip, wa.othersOff, wb.newOff]));
+    check("welcome: B has the lock's line, without \"Stop all still works\"", wb.line === WLOCK && !wb.yellow, wb.line);
+    const welLocked = await disabledIn(B);
+    check("welcome: …and its controls are locked with the same reason; Stop all is free", LOCKED.every((x) => welLocked.off.includes(x)) && welLocked.tips.includes(WLOCK) && !welLocked.off.includes("stopAll"), J({ missing: LOCKED.filter((x) => !welLocked.off.includes(x)), tips: welLocked.tips }));
+    await A.bringToFront();
+    await shot(A, "welcome-step1");
+    // The sound test, and a participant code, refused
+    const busyTest = await A.evaluate(() => { S.sound.error = ""; ACTIONS.runTest.run(); return new Promise((r) => setTimeout(() => r([S.chat.state, S.sound.error]), 400)); });
+    check("welcome: a refused sound test has its own words (S8-56)", busyTest[0] === "welcome" && busyTest[1] === "The test can't run while the robot is welcoming a new user. Try again when it's done.", J(busyTest));
+    await B.evaluate(() => { go("settings"); userSet("research.draft", "P77"); render(); document.querySelector('[data-act="setParticipant"]').click(); });
+    await until(B, () => !document.querySelector("#participantErr").hidden, 3000);
+    const code = await B.evaluate(() => ({ err: document.querySelector("#participantErr").textContent, box: document.querySelector("#setParticipant").value, off: document.querySelector('[data-act="setParticipant"]').disabled }));
+    check("welcome: a participant code is refused after Set; the code stays and Set still works (S8-57)", J(code) === J({ err: "Wait until the welcome has ended.", box: "P77", off: false }), J(code));
+    check("welcome: no bar on Settings (S8-35)", (await wel(B)).bar === "" && await B.evaluate(() => S.routine?.name === "onboarding"));
+    await B.evaluate(() => { userSet("research.draft", ""); document.querySelector("#participantErr").hidden = true; go("console"); });
+
+    // A tab opened mid-welcome
+    const ctxW = await browser.createBrowserContext();
+    const W = await open(ctxW, "mid-welcome", null, true);
+    await bothStep(3, 30000);
+    await until(A, () => S.chat.state === "idle", 10000);
+    await W.evaluate(() => go("chat"));
+    await sleep(400);
+    let ww = await wel(W);
+    check("welcome: a tab opened mid-welcome: no window, the bar without Skip, the Welcome chat with every line so far", !ww.window && ww.bar === "Welcome: step 3 of 5" && !ww.skip && ww.title === "Welcome" && J(ww.ais) === J(LINES.slice(0, 7)), J(ww));
+    wa = await wel(A);
+    check("welcome: in step 3 A shows the seven lines, and the message box is free", J(wa.ais) === J(LINES.slice(0, 7)) && wa.page === "chat" && wa.box && !wa.sendOff && !wa.micOff && wa.voice === "" && wa.newOff && wa.othersOff === true, J(wa));
+    await A.bringToFront();
+    await shot(A, "welcome-step3");
+    // A question in another chat: refused, with the robot's own words
+    await W.evaluate((id) => { showChat(id); }, oldChat);
+    await sleep(300);
+    await ask(W, "In the wrong chat");
+    await until(W, () => !document.querySelector("#chatErr").hidden, 3000);
+    const own = await W.evaluate((id) => send("chat.send", { text: "x", conversation_id: id }), oldChat);
+    ww = await wel(W);
+    const typedStays = await W.evaluate(() => document.querySelector("#chatInput").value);
+    check("welcome: a question in another chat is refused with the robot's own reason, and the text stays", own.code === "PERIPHERAL_BUSY" && own.message && ww.chatErr === own.message + "." && typedStays === "In the wrong chat", J({ own, err: ww.chatErr, typedStays }));
+    await clickSel(W, "#micBtn");
+    await until(W, () => !document.querySelector("#chatErr").hidden && !S.chat.asking, 3000);
+    check("welcome: so is talking there", (await wel(W)).chatErr === own.message + ".", J((await wel(W)).chatErr));
+    await W.evaluate(() => { document.querySelector("#chatInput").value = ""; });
+    // The question; cycling is on, so step 4's SAD shows over a cycling screen
+    inject("host_cycle:on");
+    await ask(A, "What is photosynthesis?");
+    await until(A, () => S.chat.state === "thinking", 4000);
+    wa = await wel(A);
+    check("welcome: while its question is answered A has Stop, and the other chats stay greyed; no waiting routine", wa.send === "Stop" && !wa.sendOff && wa.newOff && wa.othersOff === true && wa.name === "onboarding", J(wa));
+    const s4 = await bothStep(4, 20000);
+    await until(A, () => S.view === "console", 3000);
+    await until(A, () => S.face.mood === "SAD", 3000);
+    await Promise.all([A, B].map((p) => p.evaluate(() => { drawRobot(); })));
+    [wa, wb] = await bothWel();
+    check("welcome: step 4: A goes to the Console page with the Face controls open and the yellow outline; B stays, without it (S8-53, S8-54)", s4 && wa.page === "console" && wa.sel === "face" && wa.yellow && !wb.yellow && wb.page === "console", J({ s4, wa, wb }));
+    check("welcome: both say to choose a happy face", wa.line === WSMILE && wb.line === WSMILE && wa.bar === "Welcome: step 4 of 5", J([wa.line, wb.line]));
+    check("welcome: the drawing doesn't say \"Cycling\" over the welcome's SAD (S8-55)", wa.mood === "SAD" && wa.label === "" && wb.label === "" && await A.evaluate(() => S.face.cycle === true), J([wa.mood, wa.label, wb.label]));
+    const welFree = await disabledIn(A);
+    const FACE_FREE = [...MOOD, "face.cycle", "reset:face"];
+    check("welcome: the faces, cycling and the face reset are free; Blink and the rest stay locked", !FACE_FREE.some((x) => welFree.off.includes(x)) && LOCKED.filter((x) => !FACE_FREE.includes(x)).every((x) => welFree.off.includes(x)) && welFree.tips.includes(WSMILE), J(welFree));
+    await A.evaluate(() => go("chat"));
+    wa = await wel(A);
+    check("welcome: in step 4 the chat still says \"Welcoming a new user\" in place of the message box", wa.voice === "Welcoming a new user" && !wa.box && wa.sendOff, J(wa));
+    await A.evaluate(() => { go("console"); });
+    await A.bringToFront();
+    await shot(A, "welcome-step4");
+    await until(A, (t) => S.chat.msgs.some((m) => m.text === t), 5000, LINES[7]);
+    await click(A, "mood:SAD");
+    await sleep(700);
+    check("welcome: another face isn't a smile", (await wel(A)).step === 4);
+    await click(A, "mood:HAPPY");
+    const s5 = await bothStep(5, 5000);
+    await until(A, () => S.view === "chat", 3000);
+    [wa, wb] = await bothWel();
+    check("welcome: HAPPY: step 5, A is back on the Welcome chat, B stays on its page (S8-33)", s5 && wa.page === "chat" && wa.title === "Welcome" && wb.page === "console" && wa.marks === "5/5", J({ s5, wa, wb }));
+    const over = await welOver([A, B, W]);
+    await sleep(600);
+    [wa, wb] = await bothWel();
+    check("welcome: the end: no bar, nothing locked or greyed, not offered again", over && cleared([wa, wb]) && !wa.onboarding && !wb.onboarding && wa.box && !wa.sendOff, J([wa, wb]));
+    check("welcome: …A stays on the Welcome chat, the robot's current one, with all nine lines and the answer; the face stays HAPPY", wa.title === "Welcome" && wa.openId === wa.activeId && J(wa.ais) === J([...LINES.slice(0, 7), ANSWER, ...LINES.slice(7)]) && wb.mood === "HAPPY", J({ ais: wa.ais, mood: wb.mood }));
+    const asked = ollamaRequests().pop().messages.map((m) => m.content).join("\n");
+    check("welcome: the model was sent none of the lines", !LINES.some((l) => asked.includes(l)), asked.slice(0, 300));
+    await ask(A, "And after it?");
+    await until(A, () => answering(), 4000);
+    await bothIdle(12000);
+    check("welcome: the next question goes on in the Welcome chat (S8-06)", (await wel(A)).openId === wa.openId && (await cv(A)).users.length === 2, J((await cv(A)).users));
+    await freshly(W);
+    check("welcome: …and no window for the next connection", !(await wel(W)).window);
+    await A.evaluate(() => send("research.set", { waiting: false }));
+
+    // ---- Skip mid-way, and what ends it ----
+    inject("host_cycle:off");
+    setWelcome(QUICK);
+    await startBy(A);
+    await atStep(A, 2, 8000);
+    const others = await B.evaluate(() => send("routine.skip"));
+    check("welcome: another console can't skip it", others.code === "PERIPHERAL_BUSY" && (await wel(A)).name === "onboarding", J(others));
+    await clickSel(A, "#welcomeBarSkip");
+    const skipped = await welOver();
+    await sleep(400);
+    [wa, wb] = await bothWel();
+    check("welcome: Skip in the bar ends it in both tabs, and it isn't offered again", skipped && cleared([wa, wb]) && !wa.onboarding, J({ skipped, wa, wb }));
+    check("welcome: …A stays on the Welcome chat", wa.page === "chat" && wa.title === "Welcome", J(wa));
+
+    // Close the starting tab, reload it, close a watching one, Stop all
+    await startBy(W);
+    await atStep(W, 2, 8000);
+    await A.evaluate(() => disconnect());
+    await sleep(1200);
+    check("welcome: closing a watching tab changes nothing", (await wel(W)).name === "onboarding" && (await wel(B)).name === "onboarding");
+    await W.goto("about:blank");
+    const closed = await welOver([B], 5000);
+    check("welcome: closing the tab that started it ends it, and it stays offered", closed && (await wel(B)).onboarding && !(await wel(B)).window, J(await wel(B)));
+    await W.goto(CONSOLE_URL, { waitUntil: "load" });
+    await reconnectTab(W, true);
+    check("welcome: …the next connection gets the window", await isWindow(W));
+    await reconnectTab(A);
+    await clickSel(W, "#welcomeStart");
+    await atStep(W, 2, 8000);
+    await W.reload({ waitUntil: "load" });
+    const reloaded = await welOver([A, B], 5000);
+    await reconnectTab(W, true);
+    check("welcome: reloading the tab that started it ends it too, and the window is back there", reloaded && await isWindow(W) && (await wel(W)).page === "console", J({ reloaded }));
+    // A Wi-Fi drop: the starter reconnects by itself, as someone new, with the window
+    await clickSel(W, "#welcomeStart");
+    await atStep(W, 1, 5000);
+    await W.evaluate(() => C.ws.close());
+    const dropped = await until(W, () => C.reconnecting, 3000), comeBack = await until(W, () => C.connected && S.settings.known && S.chat.known, 8000);
+    check("welcome: a lost connection ends it, and the window is back after the automatic reconnect (S8-51)", dropped && comeBack && await isWindow(W) && await welOver([A, B, W], 4000) && !(await wel(W)).skip, J(await wel(W)));
+    // …also when the robot notices the drop only after the reconnect
+    const lateOffer = await W.evaluate(() => {
+        closeWelcome();
+        S.startedRun = { runId: "r1", chatId: "c1" };
+        setRoutine({ run_id: "r1", routine: "onboarding", locks: [], step: 2, of: 5 });
+        onDisconnect[0]();
+        S.startedRun = null;
+        const during = document.querySelector("#welcomeBg").hidden && !isStarter();
+        routineDone();
+        return during && !document.querySelector("#welcomeBg").hidden;
+    });
+    check("welcome: …also when the robot notices the drop only after it", lateOffer);
+    const stoppedBy = await W.evaluate(() => {
+        closeWelcome();
+        setRoutine({ run_id: "r2", routine: "onboarding", locks: [], step: 2, of: 5 });
+        routineDone();
+        return document.querySelector("#welcomeBg").hidden;
+    });
+    check("welcome: …but a watching tab gets no window when someone else's welcome is cancelled", stoppedBy);
+
+    await freshly(A);
+    await isWindow(A);
+    await clickSel(A, "#welcomeStart");
+    await atStep(A, 2, 8000);
+    await B.evaluate(() => document.querySelector("#stopAll").click());
+    const allStopped = await welOver([A, B], 6000);
+    await sleep(400);
+    [wa, wb] = await bothWel();
+    check("welcome: Stop all in B ends it in both; it stays offered, without a window now", allStopped && cleared([wa, wb]) && wa.onboarding && !wa.window && !wb.window, J([wa, wb]));
+
+    // Skip while the first question is answered stops the answer too; talking in step 3
+    await freshly(A);
+    await isWindow(A);
+    setOllama({ mode: "stall" });
+    setMic("question");
+    await clickSel(A, "#welcomeStart");
+    await atStep(A, 3, 30000);
+    await until(A, () => S.chat.state === "idle", 8000);
+    await clickSel(A, "#micBtn");
+    const heard = await until(A, (t) => S.chat.state === "thinking" && S.chat.msgs.some((m) => m.role === "user" && m.text === t), 10000, SPOKEN);
+    check("welcome: step 3's question can be spoken from A, into the Welcome chat", heard && (await wel(A)).title === "Welcome", J(await wel(A)));
+    await clickSel(A, "#welcomeBarSkip");
+    const skipAnswer = await welOver([A, B], 8000);
+    await sleep(400);
+    ca = await cv(A);
+    check("welcome: Skip stops that answer too (S8-29)", skipAnswer && lastAi(ca).status === "stopped" && !(await wel(A)).onboarding, J(lastAi(ca)));
+    setMic("quiet");
+
+    // Both time limits: no question, no smile. A goes back to the chat for step 5 (A62)
+    setOllama({ mode: "normal", first_delay: 0 });
+    setWelcome({ ...QUICK, first_question_s: 2, smile_s: 2 });
+    await startBy(A);
+    const t4 = await atStep(A, 4, 30000);
+    await until(A, () => S.view === "console", 2000);
+    const at4 = await wel(A), t5 = await atStep(A, 5, 12000);
+    await until(A, () => S.view === "chat", 3000);
+    wa = await wel(A);
+    const limits = await welOver();
+    check("welcome: with no question and no smile it goes on by itself; A goes to the Console page and back to the chat", t4 && at4.page === "console" && at4.yellow && t5 && wa.page === "chat" && wa.title === "Welcome" && limits && !(await wel(A)).onboarding, J({ t4, at4: at4.page, t5, wa: wa.page, limits }));
+
+    // Deleting the Welcome chat while it runs
+    setWelcome(QUICK);
+    await startBy(A);
+    await atStep(A, 2, 8000);
+    await B.evaluate(() => send("chat.delete", { id: S.chat.activeId }));
+    const deleted = await welOver([A, B], 6000);
+    await sleep(400);
+    wa = await wel(A);
+    check("welcome: deleting its chat ends it; A shows a blank chat and can ask again", deleted && cleared([wa]) && wa.openId === null && wa.box && wa.onboarding, J(wa));
+
+    // On a phone: the bar, its Skip and the window fit
+    await A.setViewport({ width: 360, height: 700 });
+    await freshly(A);
+    await isWindow(A);
+    const fits = (p) => p.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll("#welcomeBg .modal, #welcomeBar, #welcomeBarSkip, #welcomeText")].filter((e) => e.offsetWidth).every((e) => { const r = e.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth + 0.5; }));
+    const fitWindow = await fits(A);
+    await clickSel(A, "#welcomeStart");
+    await atStep(A, 1, 5000);
+    await sleep(300);
+    await A.bringToFront();
+    await shot(A, "welcome-phone");
+    check("welcome: on a phone the window, the bar and Skip fit, the bar's text on one line", fitWindow && await fits(A) && await A.evaluate(() => document.querySelector("#welcomeText").getBoundingClientRect().height < 26) && (await wel(A)).skip);
+    await clickSel(A, "#welcomeBarSkip");
+    await welOver();
+    await A.setViewport({ width: 1280, height: 860 });
+
+    // A host without the welcome
+    await offer();
+    const ctxX = await browser.createBrowserContext();
+    const X = await open(ctxX, "step 7 host", (p) => p.evaluateOnNewDocument(() => { window.__oldHost = "step7"; }), true);
+    await sleep(500);
+    const wx = await wel(X);
+    check("welcome: a host without routine.run shows no window, with the switch on", !wx.window && wx.onboarding && !wx.bar, J(wx));
+    await ctxX.close();
+    await offer(false);
+    await ctxW.close();
+    setVoice();
+    await sleep(300);
+    await Promise.all([A, B].map((p) => p.evaluate(() => { document.querySelector("#welcomeBg").hidden = true; })));
+    newLines();
+
     // The host restarts: the console reconnects by itself within 30 s, or goes to the Connect page
     await Promise.all([A, B].map(toChat));
     const before = await cv(A);
@@ -1545,7 +1894,7 @@ print(json.dumps(out))`, zpath], { encoding: "utf8" }));
     check("reconnect: a host stopped for longer: still trying at 25 s, then the Connect page", trying.every(Boolean) && gaveUp.every(Boolean) && /Lost the connection/.test(note), J({ trying, gaveUp, note }));
     await down;
     await sleep(2500);
-    await Promise.all([A, B].map(reconnectTab));
+    await Promise.all([A, B].map((p) => reconnectTab(p)));
     newLines();
 
     // ---- Power ----
