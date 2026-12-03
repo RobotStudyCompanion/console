@@ -9,6 +9,8 @@ async function syncFromRobot() {
         S.robot.verbs = new Set(st.result?.verbs || []);
         S.robot.startupCount = st.result?.startup_count ?? null;
     }
+    // Before the ring: a routine's light isn't the user's own colour
+    await readRoutine();
     const ps = await send("peripherals.status");
     if (ps?.ok && ps.result) applyPeripherals(ps.result);
     if (supports("ring.status")) {
@@ -69,10 +71,14 @@ function ringColourOf(p) {
     const c = Array.isArray(p.rgb) && p.rgb.length === 3 ? p.rgb : [p.r, p.g, p.b];
     return c.every((x) => typeof x === "number" && Number.isFinite(x)) ? c.map((x) => clamp(Math.round(x), 0, 255)) : null;
 }
-// A colour the robot has that this console didn't send: shown as it is, at full brightness
+// A colour the robot has that this console didn't send: shown as it is, at full brightness. The user's own colour
+// coming back after a routine is shown with the user's own brightness.
 function showRingColour(p) {
-    const c = ringColourOf(p), mine = ringParams();
-    if (c && (c[0] !== mine.r || c[1] !== mine.g || c[2] !== mine.b)) Object.assign(S.ring, { r: c[0], g: c[1], b: c[2], level: 100 });
+    const c = ringColourOf(p);
+    if (!c) return;
+    const makes = (look) => Object.values(ringParams(look)).every((v, i) => v === c[i]);
+    if (!makes(S.ring)) Object.assign(S.ring, makes(S.ringOwn) ? S.ringOwn : { r: c[0], g: c[1], b: c[2], level: 100 });
+    if (!S.routine) S.ringOwn = ringLook(S.ring);
 }
 // ring.status after connecting (RB1/RC4): the colour too, so a console that connects later shows the robot's
 // colour, not its own default. current_mode is null after ring.off and "off" after ring.mode off; an older host
@@ -84,6 +90,8 @@ function applyRingStatus(r) {
 // The screen's face as the host knows it (its cyd.state event): the screen reports it, or an older screen gets what
 // was last sent to it. null means not known.
 function applyScreen(d) {
+    // The square starts now, not at every cyd.state that still says THINKING
+    if (d.mood === "THINKING" && S.face.mood !== "THINKING") thinkingFrom = performance.now();
     robotSet("face.mood", typeof d.mood === "string" ? d.mood : null);
     robotSet("face.cycle", typeof d.cycle === "boolean" ? d.cycle : null);
     robotSet("face.reports", d.reports === true);
@@ -198,8 +206,8 @@ const ON_EVENT = {
     "flipper.right.state": flipEvent("right"),
     "ring.mode": (d) => {
         S.ring.mode = d.mode || "off";
-        // A colour someone else set
-        if (!fresh("ring")) showRingColour(d.params);
+        // A colour someone else set, or the routine's
+        if (S.routine || !fresh("ring")) showRingColour(d.params);
         render();
     },
     "button_led.state": (d) => robotSet("led.mode", d.mode || "off"),
@@ -211,6 +219,8 @@ const ON_EVENT = {
     "system.poweroff": powerEvent("poweroff"),
     "settings.changed": applySettings,
     "research.changed": applyResearch,
+    "routine.started": (d) => routineStarted(d),
+    "routine.done": () => routineDone(),
     // The chat's events (js/chat.js)
     "chat.turn": (d) => chatTurn(d),
     "chat.delta": (d) => chatDelta(d),

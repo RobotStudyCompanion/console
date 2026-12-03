@@ -46,6 +46,7 @@ function onMessage(e, main) {
         const verb = p ? p.verb : msg.id || "?";
         if (msg.ok) { if (!p?.quiet) log("ack", `${verb} ok`, msg); }
         else log("err", `${verb}: ${msg.code}${msg.message ? " · " + msg.message : ""}`, msg);
+        if (msg.code === "PERIPHERAL_BUSY") refusedBusy(verb);
         if (p) p.resolve(msg);
     } else if (msg.type === "event") {
         // Every socket receives every event; handle them once, from the main socket
@@ -55,7 +56,7 @@ function onMessage(e, main) {
         const gap = typeof msg.seq === "number" && C.evSeq != null && msg.seq !== C.evSeq + 1;
         if (typeof msg.seq === "number") C.evSeq = msg.seq;
         applyEvent(msg.topic, msg.data || {});
-        if (gap) onEventGap();
+        if (gap) { onEventGap(); readRoutine(); }
     } else {
         log("info", `unknown message: ${String(e.data).slice(0, 200)}`);
     }
@@ -112,15 +113,17 @@ function onMainClose(e) {
 function disconnect() {
     const host = S.robot.host;
     if (C.reconnecting) { stopReconnecting(`Disconnected from ${host}.`); return; }
-    // Nothing on the robot stops the motors when a client leaves (host.md §3), so stop them first
     stopRobotQuietly();
     C.expectClose = `Disconnected from ${host}.`;
     log("info", "disconnected");
     const ws = C.ws;
     setTimeout(() => { try { ws && ws.close(); } catch {} }, 150);
 }
-// Best effort: flippers stopped and calibration holds released, without waiting for replies
+// Before leaving. A host with robot.stop_all stops what this connection started by itself, so nothing is sent there:
+// a stop from here would stop every console's flippers, and the waiting routine's (S7-48). An older host, or one whose
+// verbs aren't known yet, gets flippers stopped and holds released, without waiting for replies.
 function stopRobotQuietly() {
+    if (S.robot.verbs.has("robot.stop_all")) return;
     send("flipper.stop_all", {}, { urgent: true });
     send("servo.hold.stop", {}, { urgent: true });
 }

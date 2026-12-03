@@ -103,6 +103,6 @@ Object.assign(ACTIONS, {
     power: { run: (arg) => (arg ? powerAction(arg) : openPower()) },
     closePower: { run: () => { $("#powerBg").hidden = true; } },
     disconnect: { run: () => { closeMenu(); disconnect(); } },
-    resetAll: { run: () => openModal("#resetBg", '[data-act="closeReset"]') },
+    resetAll: { off: presetsLocked, run: () => openModal("#resetBg", '[data-act="closeReset"]') },
     closeReset: { run: () => { $("#resetBg").hidden = true; } },
 });

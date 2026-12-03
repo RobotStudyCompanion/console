@@ -10,12 +10,15 @@ CTL_DIR is how the test talks to it:
   answer_vol    if it exists, the screen answers `vol?` with `vol:   NN`, like firmware that can show host state
   mic           what the microphone hears while it is open: "quiet" (default, room noise), "talk" (a voice from 0.6 s on,
                 for as long as it is open) or "question" (a voice from 0.6 to 1.6 s, then quiet)
+  waiting.json  the waiting routine's times for its next run ({"first_s": [4, 4], "gap_s": ..., "excited_s": ...,
+                "rainbow_s": ...}), and "actions": which it plays, in order. Without it: the host's own times and shuffle
   power         "allow" (default), "refuse" (power status says no), or "fail" (the request is scheduled,
                 then the system refuses it after all). The machine's own power is never touched: the fake
                 backend's FakePower only logs.
 """
 import asyncio
 import inspect
+import json
 import math
 import os
 import random
@@ -54,6 +57,24 @@ def init(self, *a, **k):
     screens.append(self)
 
 
+# Faces shown with show: (step 7), as the firmware does it: on top of the face underneath, which comes back
+face = {"under": "NEUTRAL", "show": None}
+
+
+async def show(self, line):
+    cmd, _, value = line.partition(":")
+    if cmd == "show" and value != "off":
+        face["show"] = value
+        await self.inject(f"host_face:{value}")
+    elif cmd == "show" and face["show"]:
+        face["show"] = None
+        await self.inject(f"host_face:{face['under']}")
+    elif cmd == "mood":
+        face.update(under=value, show=None)
+    elif cmd == "host_face" and not face["show"]:
+        face["under"] = value
+
+
 async def write_line(self, line):
     await orig_write(self, line)
     with open(os.path.join(ctl, "written"), "a") as f:
@@ -63,6 +84,7 @@ async def write_line(self, line):
             last_vol["v"] = int(line[4:])
         except ValueError:
             pass
+    await show(self, line)
     if line == "vol?" and os.path.exists(os.path.join(ctl, "answer_vol")):
         await self.inject(f"vol:   {last_vol['v']}")
 
@@ -127,6 +149,24 @@ power.FakePower.status = status
 power.FakePower.request = request
 
 
+# ---- The waiting routine's times ----
+from rsc_host.routines import waiting  # noqa: E402
+
+orig_play = waiting.Waiting.play
+
+
+async def play(self, run):
+    settings = json.loads(ctl_file("waiting.json") or "{}")
+    if "actions" in settings:
+        self.pool._left = list(settings.pop("actions"))
+    for k, v in settings.items():
+        setattr(self, k, tuple(v) if isinstance(v, list) else v)
+    await orig_play(self, run)
+
+
+waiting.Waiting.play = play
+
+
 # ---- Lines from the screen ----
 async def pump():
     path = os.path.join(ctl, "inject")
@@ -141,6 +181,7 @@ async def pump():
         pos += len(data)
         for line in data.decode().splitlines():
             if line and screens:
+                await show(screens[-1], line)
                 await screens[-1].inject(line)
 
 

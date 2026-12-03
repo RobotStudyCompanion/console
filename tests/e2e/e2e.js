@@ -25,6 +25,8 @@ const setVoice = ({ stt = {}, tts = {} } = {}) => fs.writeFileSync(path.join(CTL
 const SPOKEN = "What is photosynthesis?";
 // What the fake microphone hears: quiet, talk or question (harness.py)
 const setMic = (mode) => fs.writeFileSync(path.join(CTL, "mic"), mode);
+// The waiting routine's times and actions from its next run on (harness.py)
+const setWaiting = (settings) => fs.writeFileSync(path.join(CTL, "waiting.json"), JSON.stringify(settings));
 // Every question the robot sent the fake Ollama, oldest first (tests/e2e/ollama.py writes them)
 const ollamaRequests = () => fs.readFileSync(path.join(CTL, "ollama_requests.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 // Kills the fake robot's host; run.sh starts it again at once, or after `downMs` (ctl/hold)
@@ -55,7 +57,21 @@ const hook = () => {
     // Every connection the page opens, by address (step 4: the file connections)
     window.__sockets = [];
     const WS = window.WebSocket;
-    window.WebSocket = class extends WS { constructor(url, protocols) { super(url, protocols); window.__sockets.push(String(url)); } };
+    window.WebSocket = class extends WS { constructor(url, protocols) {
+        super(url, protocols);
+        window.__sockets.push(String(url));
+        // A tab with __oldHost set sees a host from before step 7 (__oldHost "step1": also without robot.stop_all)
+        if (!window.__oldHost) return;
+        let handler = null;
+        Object.defineProperty(this, "onmessage", { get: () => handler, set: (f) => { handler = f; } });
+        this.addEventListener("message", (e) => {
+            if (typeof e.data !== "string") { handler?.(e); return; }
+            const m = JSON.parse(e.data);
+            if (m.topic?.startsWith("routine.")) m.topic = "unknown";
+            if (m.result?.verbs) m.result.verbs = m.result.verbs.filter((v) => v !== "routine.status" && !(window.__oldHost === "step1" && v === "robot.stop_all"));
+            handler?.({ data: JSON.stringify(m) });
+        });
+    } };
     const orig = WS.prototype.send;
     WebSocket.prototype.send = function (d) {
         try { const m = JSON.parse(d); window.__sent.push({ verb: m.verb, args: m.args || {} }); } catch {}
@@ -130,11 +146,12 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
 (async () => {
     const browser = await puppeteer.launch({ headless: true, args: ["--no-sandbox"], ...(CHROME ? { executablePath: CHROME } : {}) });
     const errors = [];
-    async function open(ctx, name) {
+    async function open(ctx, name, before) {
         const p = await (ctx || browser).newPage();
         p.on("pageerror", (e) => errors.push(`${name}: ${e.message}`));
         await p.setViewport({ width: 1280, height: 860 });
         await p.evaluateOnNewDocument(hook);
+        await before?.(p);
         await p.goto(CONSOLE_URL, { waitUntil: "load" });
         await p.evaluate((port) => { cfHost.value = "127.0.0.1"; cfPort.value = port; cfToken.value = "dev"; cfSubmit.click(); }, ROBOT_PORT);
         await p.waitForFunction(() => S.robot.status === true, { timeout: 8000 });
@@ -1233,6 +1250,283 @@ print(json.dumps(out))`, zpath], { encoding: "utf8" }));
         oldHost && isOff && J(typedSent) === J([{ speak_typed: true }]) && !(await F.evaluate(() => document.querySelector("#setSpeakTyped").checked)), J({ oldHost, isOff, typedSent }));
     await F.close();
     await ctxF.close();
+
+    // ---- The waiting routine (step 7) ----
+    // What a tab shows: the line, the lock, the face and the ring
+    const waitView = (p) => p.evaluate(() => {
+        drawRobot();
+        const leds = [...document.querySelectorAll("#consoleRoot .rb-px")];
+        return { line: document.querySelector("#routineLine").textContent.trim(), routine: !!S.routine, mood: S.face.mood, look: document.querySelector("#rbEyes .rb-face")?.getAttribute("transform") || "",
+            stopOff: document.querySelector("#stopAll").disabled, fills: new Set(leds.map((e) => e.style.fill)).size, ring: { mode: S.ring.mode, r: S.ring.r, g: S.ring.g, b: S.ring.b, level: S.ring.level } };
+    });
+    // Every control and button of the Robot page that is disabled, by part. Leaves the page on the part it was.
+    const disabledIn = (p) => p.evaluate(() => {
+        go("console");
+        const was = S.ui.sel, out = new Set(), tips = new Set();
+        for (const s of SECTIONS) {
+            selectPart(s.id);
+            for (const e of document.querySelectorAll("#consoleRoot [data-k], #consoleRoot [data-act], #resetBg [data-act], #stopAll")) if (e.disabled) out.add(e.dataset.k || e.dataset.act);
+            for (const e of document.querySelectorAll("#consoleRoot [data-act]:disabled, #consoleRoot [data-field].is-off")) if (e.title) tips.add(e.title);
+        }
+        selectPart(was);
+        return { off: [...out].sort(), tips: [...tips] };
+    });
+    // Everything the person set: the sliders and choices as drawn, and the face
+    const mySettings = (p) => p.evaluate(() => {
+        go("console");
+        const was = S.ui.sel;
+        selectPart("light");
+        const val = (k) => document.querySelector(`input[type=range][data-k="${k}"]`).value;
+        const ring = ["ring.r", "ring.g", "ring.b", "ring.level"].map(val).concat(document.querySelector('[data-k="ring.mode"]:checked')?.value ?? "none");
+        selectPart("led");
+        const led = document.querySelector('[data-k="led.mode"]:checked')?.value ?? "none";
+        selectPart("face");
+        const face = [...document.querySelectorAll("[data-mood][aria-pressed=true]")].map((b) => b.dataset.mood);
+        selectPart(was);
+        return { ring, led, face };
+    });
+    const waits = (p, on, ms = 8000) => until(p, (o) => !!S.routine === o, ms, on);
+    const bothWait = (on, ms) => Promise.all([A, B].map((p) => waits(p, on, ms)));
+    const LINE = "The robot is thinking. Its controls are locked until it answers. Stop all still works.";
+    const CORNERS = [[-20, -14], [20, -14], [20, 14], [-20, 14]];
+    const endIt = async () => { await A.evaluate(() => send("chat.stop", {}, { urgent: true })); await bothIdle(6000); };
+    newLines();
+    await A.evaluate(() => { userSet("mic.on", true); });
+    inject("host_face:HAPPY");
+    await Promise.all([A, B].map((p) => p.evaluate(() => { go("console"); selectPart("light"); })));
+    // A dimmed colour, set in A: B shows the same light at its own sliders
+    await A.evaluate(() => { Object.assign(S.ring, { r: 255, g: 0, b: 0, level: 40, mode: "pulse" }); sendRing(); S.led.mode = "breathe"; sendLed(); render(); });
+    await sleep(900);
+    const free = { A: await disabledIn(A), B: await disabledIn(B) };
+    const mine = { A: await mySettings(A), B: await mySettings(B) };
+    check("wait: (before) a dimmed red ring in A, the same red in B, HAPPY in both", J(mine.A.ring) === J(["255", "0", "0", "40", "pulse"]) && J(mine.B.ring) === J(["102", "0", "0", "100", "pulse"]) && J([mine.A.face, mine.B.face]) === J([["HAPPY"], ["HAPPY"]]), J(mine));
+
+    // Waiting off
+    setOllama({ mode: "stall" });
+    await ask(A, "Question with waiting off");
+    await until(B, () => S.chat.state === "thinking", 5000);
+    await sleep(800);
+    let wv = await Promise.all([A, B].map(waitView));
+    let dis = [await disabledIn(A), await disabledIn(B)];
+    check("wait: waiting off: no line, nothing locked, the face stays", wv.every((w) => !w.line && !w.routine && w.mood === "HAPPY") && J(dis[0].off) === J(free.A.off) && J(dis[1].off) === J(free.B.off), J({ wv, dis }));
+    await endIt();
+
+    // Waiting on: both tabs lock
+    await A.evaluate(() => send("research.set", { waiting: true }));
+    await B.evaluate(() => { ACTIONS.savePreset.run(); document.querySelector("#presetName").value = "Mid-wait"; });
+    setWaiting({ first_s: [60, 60] });
+    newLines();
+    await A.bringToFront();
+    await ask(A, "Question with waiting on");
+    const begun = await bothWait(true);
+    await until(A, () => S.face.mood === "THINKING", 3000);
+    // The square, seen by what A draws: 20 times a second
+    const seen = await A.evaluate(() => new Promise((done) => {
+        const out = [], t0 = performance.now(), from = thinkingFrom;
+        const tick = setInterval(() => {
+            const m = /translate\(([-\d.]+) ([-\d.]+)\)/.exec(document.querySelector("#rbEyes .rb-face")?.getAttribute("transform") || "translate(0 0)");
+            out.push([Math.round(performance.now() - from), +m[1] / LOOK_SCALE, +m[2] / LOOK_SCALE]);
+            if (performance.now() - t0 > 6200) { clearInterval(tick); done(out); }
+        }, 50);
+    }));
+    // At rest in a corner: in the last half second of each 1.2 s
+    const corner = (i) => seen.filter(([t]) => t > i * 1200 + 700 && t < (i + 1) * 1200 - 50);
+    const corners = [0, 1, 2, 3, 4].map((i) => corner(i).length > 2 && corner(i).every(([, x, y]) => Math.abs(x - CORNERS[i % 4][0]) < 1.5 && Math.abs(y - CORNERS[i % 4][1]) < 1.5));
+    wv = await Promise.all([A, B].map(waitView));
+    check("wait: THINKING: the drawn eyes go clockwise from top left, 1.2 s per corner, then round again", corners.every(Boolean), J({ corners, seen: seen.filter((_, i) => i % 6 === 0) }));
+    const jump = seen.filter(([t]) => t > 1200 && t < 1800).map(([t, x]) => [t - 1200, x]);
+    check("wait: …and each jump takes about 0.3 s, as the screen's spring does", jump.some(([t, x]) => t < 450 && x > 18) && jump.some(([t, x]) => t < 200 && x < 15), J(jump));
+    check("wait: the eyes are the normal ones", await A.evaluate(() => JSON.stringify(EYES.THINKING) === JSON.stringify(EYES.NEUTRAL)));
+    const screenLines = newLines();
+    check("wait: the screen got show:THINKING; no mood was sent", screenLines.includes("show:THINKING") && !screenLines.some((l) => l.startsWith("mood")), J(screenLines));
+    check("wait: there is no Thinking button, none is pressed, and a preset would leave the face out", await A.evaluate(() => { selectPart("face"); const n = document.querySelectorAll('[data-mood="THINKING"], [data-act="mood:THINKING"]').length, p = document.querySelectorAll("[data-mood][aria-pressed=true]").length; selectPart("light"); return n === 0 && p === 0 && !("face" in snapshot()); }));
+    check("wait: both tabs show the line, as a status message", begun.every(Boolean) && wv.every((w) => w.line === LINE && w.routine) && await A.evaluate(() => document.querySelector("#routineLine").getAttribute("role") === "status"), J(wv));
+    check("wait: both show the routine's soft blue pulse", wv.every((w) => J(w.ring) === J({ mode: "pulse", r: 0, g: 40, b: 120, level: 100 })), J(wv.map((w) => w.ring)));
+    dis = [await disabledIn(A), await disabledIn(B)];
+    const SWATCH = await A.evaluate(() => SWATCHES.map(([, r, g, b]) => `ringColour:${r},${g},${b}`));
+    const MOOD = await A.evaluate(() => MOODS.map(([m]) => `mood:${m}`));
+    const LOCKED = ["flip.left", "flip.right", "flip:left:-1", "flip:left:1", "flip:right:-1", "flip:right:1", "ui.speed", "ui.dz.left", "ui.dz.right", "cal.side", "calStart", "calReset",
+        "ring.mode", "ring.r", "ring.g", "ring.b", "ring.level", "ring.hex", ...SWATCH, "reset:light", ...MOOD, "blink", "face.cycle", "reset:face", "led.mode", "reset:led", "presets", "resetAll", "resetAllGo"].sort();
+    const newly = dis.map((d, i) => d.off.filter((x) => !(i ? free.B : free.A).off.includes(x)));
+    check("wait: exactly the agreed controls are locked, in both tabs (not Stop, Stop all, the movement reset, sound, mic)", newly.every((n) => J(n) === J(LOCKED)), J(newly.map((n) => ({ extra: n.filter((x) => !LOCKED.includes(x)), missing: LOCKED.filter((x) => !n.includes(x)) }))));
+    check("wait: the reason is their tooltip", dis.every((d) => d.tips.includes("The robot is thinking. Its controls are locked until it answers.")), J(dis.map((d) => d.tips)));
+    check("wait: Settings and the chat's Stop stay free", await A.evaluate(() => { go("settings"); const s = ["#setSpeakTyped", "#setWaiting", "#setPrompt"].every((x) => !document.querySelector(x).disabled); go("chat"); const b = document.querySelector("#chatSend"); const ok = s && !b.disabled && b.textContent.trim() === "Stop"; go("console"); return ok; }));
+    await shot(A, "waiting");
+    const presetRefused = await B.evaluate(() => { const n = PRESETS.length; document.querySelector("#presetForm").requestSubmit(); const e = document.querySelector("#presetErr"); const r = PRESETS.length === n && !e.hidden && /locked/.test(e.textContent); document.querySelector("#presetBg").hidden = true; return r; });
+    check("wait: a preset form opened before the wait can't save during it", presetRefused);
+
+    // A custom command is answered as busy
+    await A.evaluate(() => { selectPart("advanced"); document.querySelector("#c-custom-verb").value = "ring.mode"; document.querySelector("#c-custom-args").value = '{"mode": "solid", "params": {"r": 9, "g": 9, "b": 9}}'; document.querySelector('[data-act="customSend"]').click(); });
+    await until(A, () => /PERIPHERAL_BUSY/.test(document.querySelector("#consoleRoot [data-slot=diag]")?.textContent || ""), 3000);
+    const busyText = await A.evaluate(() => document.querySelector("#consoleRoot [data-slot=diag]").textContent);
+    check("wait: a custom command for the ring shows the busy reply", /PERIPHERAL_BUSY/.test(busyText) && /The robot is answering/.test(busyText), busyText);
+    // A command sent just before the lock arrives is refused, and its control goes back
+    await A.evaluate(() => { selectPart("light"); userSet("flip.left", 40); userSet("ring.level", 90); S.led.mode = "off"; sendLed(); setMood("SAD"); S.cal.holding = true; S.cal.heldUs = 1500; S.cal.us = 1620; CONTROLS["cal.us"].apply(); });
+    await sleep(1200);
+    const backTo = await A.evaluate(() => { S.cal.holding = false; return { flip: S.flip.left, led: S.led.mode, mood: S.face.mood, ring: [S.ring.r, S.ring.g, S.ring.b, S.ring.level], us: S.cal.us }; });
+    check("wait: controls whose command is refused as busy go back to what the robot has", J(backTo) === J({ flip: 0, led: "breathe", mood: "THINKING", ring: [0, 40, 120, 100], us: 1500 }), J(backTo));
+
+    // Tabs that connect mid-wait: one as usual, one that asks for less animation, one that sees an older host
+    const ctxL = await browser.createBrowserContext(), ctxR = await browser.createBrowserContext(), ctxO = await browser.createBrowserContext();
+    const late = await open(ctxL, "late");
+    const lateV = await waitView(late), lateD = await disabledIn(late);
+    check("wait: a tab that connects mid-wait is locked too and shows the line", lateV.line === LINE && LOCKED.every((x) => lateD.off.includes(x)) && lateV.mood === "THINKING" && !lateV.stopOff, J({ lateV, missing: LOCKED.filter((x) => !lateD.off.includes(x)) }));
+    const calm = await open(ctxR, "calm", (p) => p.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]));
+    await calm.bringToFront();
+    const still = [];
+    for (let i = 0; i < 9; i++) { still.push((await waitView(calm)).look); await sleep(350); }
+    const topLeft = await calm.evaluate(() => `translate(${(-20 * LOOK_SCALE).toFixed(2)} ${(-14 * LOOK_SCALE).toFixed(2)})`);
+    check("wait: with less animation asked for, the eyes stand still in the top left corner (S7-21)", still.every((x) => x === topLeft), J({ still, topLeft }));
+    const old = await open(ctxO, "old host", (p) => p.evaluateOnNewDocument(() => { window.__oldHost = "step6"; }));
+    const oldV = await waitView(old), oldD = await disabledIn(old);
+    check("wait: with a host without routine.status nothing is asked, locked or shown", !oldV.line && !oldV.routine && !LOCKED.some((x) => x !== "calSave" && oldD.off.includes(x)) && !(await sentBy(old)).some((x) => x.verb === "routine.status"), J({ oldV, off: oldD.off }));
+    await old.close();
+    await ctxO.close();
+
+    // Stop all frees every tab
+    await B.bringToFront();
+    await clickSel(B, "#stopAll");
+    const freed = (await bothWait(false, 4000)).every(Boolean) && await waits(late, false, 4000);
+    await bothIdle(5000);
+    await sleep(800);
+    wv = await Promise.all([A, B, late].map(waitView));
+    dis = [await disabledIn(A), await disabledIn(B)];
+    check("wait: Stop all in B frees every tab: no line, nothing locked, the answer stopped", freed && wv.every((w) => !w.line && !w.routine) && J(dis[0].off) === J(free.A.off) && J(dis[1].off) === J(free.B.off), J({ freed, wv, dis }));
+    check("wait: …the ring is off, the face is back, and the ring sliders are the person's own again",
+        wv.every((w) => w.ring.mode === "off" && w.mood === "HAPPY") && J((await mySettings(A)).ring.slice(0, 4)) === J(mine.A.ring.slice(0, 4)) && J((await mySettings(B)).ring.slice(0, 4)) === J(mine.B.ring.slice(0, 4)), J({ wv, a: await mySettings(A), b: await mySettings(B) }));
+
+    // A whole wait that ends with an answer: rainbow, EXCITED, then everything as before
+    await A.evaluate(() => { Object.assign(S.ring, { r: 255, g: 0, b: 0, level: 40, mode: "pulse" }); sendRing(); S.led.mode = "breathe"; sendLed(); render(); });
+    await sleep(800);
+    const lateMine = await mySettings(late);
+    setOllama({ mode: "normal", first_delay: 9 });
+    setWaiting({ first_s: [1, 1], gap_s: [4, 4], rainbow_s: 3, excited_s: 1.5, actions: ["rainbow", "excited", "wave", "flippers"] });
+    await A.bringToFront();
+    newLines();
+    await ask(A, "Question with an answer");
+    await bothWait(true);
+    const rainbowOn = await Promise.all([A, B, late, calm].map((p) => until(p, () => S.ring.mode === "rainbow", 5000)));
+    await sleep(150);
+    const ledsOf = (p) => p.evaluate(() => { drawRobot(); return [...document.querySelectorAll("#consoleRoot .rb-px")].map((e) => e.style.fill).join("|"); });
+    const rA = [await ledsOf(A)], rC = [await ledsOf(calm)];
+    await sleep(400);
+    rA.push(await ledsOf(A)); rC.push(await ledsOf(calm));
+    wv = await Promise.all([A, calm].map(waitView));
+    check("wait: the rainbow shows every LED in its own colour, turning; with less animation it stands still",
+        rainbowOn.every(Boolean) && wv.every((w) => w.fills === 16) && rA[0] !== rA[1] && rC[0] === rC[1], J({ rainbowOn, fills: wv.map((w) => w.fills), moved: rA[0] !== rA[1], calmMoved: rC[0] !== rC[1] }));
+    check("wait: no Pattern is selected during the rainbow", await A.evaluate(() => { selectPart("light"); return document.querySelectorAll('[data-k="ring.mode"]:checked').length === 0; }));
+    await shot(A, "waiting-rainbow");
+    const excited = await until(A, () => S.face.mood === "EXCITED", 6000);
+    await sleep(700);
+    const centred = (await waitView(A)).look;
+    const thinkAgain = await until(A, () => S.face.mood === "THINKING", 4000);
+    await sleep(800);
+    const again = await A.evaluate(() => [look.x, look.y].map(Math.round));
+    check("wait: during EXCITED the eyes stand where they were before; after it the square starts top left again (S7-20)", excited && centred === "" && thinkAgain && J(again) === J([-20, -14]), J({ excited, centred, thinkAgain, again }));
+    const answered = await bothWait(false, 15000);
+    await bothIdle(8000);
+    await sleep(900);
+    const afterWait = { A: await mySettings(A), B: await mySettings(B), late: await mySettings(late) };
+    check("wait: after the answer, both tabs have the same light, sliders and face as before, a dimmed colour too", answered.every(Boolean) && J(afterWait.A) === J(mine.A) && J(afterWait.B) === J(mine.B), J({ mine, afterWait }));
+    check("wait: …and so has the tab that connected mid-wait", J(afterWait.late) === J(lateMine), J({ lateMine, late: afterWait.late }));
+    const centre = await waitView(A);
+    check("wait: …and the drawn eyes are back in the middle, nothing is locked and the line is gone", centre.look === "" && !centre.line && J((await disabledIn(A)).off) === J(free.A.off), J(centre));
+    lines = newLines();
+    // THINKING is sent again only after EXCITED: the rainbow doesn't change the face (S7-50)
+    check("wait: the screen got show:THINKING once at the start, nothing after the rainbow, EXCITED, THINKING, then show:off, and no mood", J(lines.filter((l) => /^(show|mood)/.test(l))) === J(["show:THINKING", "show:EXCITED", "show:THINKING", "show:off"]), J(lines));
+    await calm.close();
+    await ctxR.close();
+
+    // Missing the end of a routine (the host drops events for a slow client) doesn't leave a tab locked
+    await late.evaluate(() => { S.routine = { runId: "gone", locks: new Set(["ring.mode"]) }; render(); C.evSeq -= 1; return send("ring.mode", { mode: "solid", params: { r: 7, g: 8, b: 9 } }); });
+    check("wait: a tab that missed routine.done finds out at the next event", await waits(late, false, 3000));
+    await A.evaluate(() => { Object.assign(S.ring, { r: 255, g: 0, b: 0, level: 40, mode: "pulse" }); return sendRing(); });
+
+    // A cycling screen: no "Cycling" label for the whole wait (S7-49)
+    inject("host_cycle:on");
+    await sleep(700);
+    const labels = async () => (await Promise.all([A, B, late].map((p) => p.evaluate(view)))).map((x) => [x.label, x.face.cycle, x.face.mood]);
+    const cycBefore = await labels();
+    setOllama({ mode: "stall" });
+    setWaiting({ first_s: [2, 2], gap_s: [60, 60], excited_s: 1.5, actions: ["excited"] });
+    await ask(A, "Question while cycling");
+    await bothWait(true);
+    await until(A, () => S.face.mood === "THINKING", 3000);
+    await sleep(300);
+    const cycThinking = await labels();
+    await until(A, () => S.face.mood === "EXCITED", 5000);
+    await sleep(300);
+    const cycExcited = await labels();
+    const ctxN = await browser.createBrowserContext();
+    const during = await open(ctxN, "during");
+    const cycDuring = await during.evaluate(view);
+    await ctxN.close();
+    await endIt();
+    await bothWait(false);
+    await sleep(700);
+    const cycAfter = await labels();
+    const all3 = (ls, want) => ls.every((l) => J(l) === J(want));
+    check("wait: with cycling on, no tab says \"Cycling\" during THINKING or EXCITED; the cycle setting stays on (S7-49)",
+        all3(cycBefore, ["Cycling", true, "HAPPY"]) && all3(cycThinking, ["", true, "THINKING"]) && all3(cycExcited, ["", true, "EXCITED"]) && cycDuring.label === "" && cycDuring.face.cycle === true, J({ cycBefore, cycThinking, cycExcited, during: [cycDuring.label, cycDuring.face] }));
+    check("wait: …and \"Cycling\" is back in every tab when the routine ends", all3(cycAfter, ["Cycling", true, "HAPPY"]), J(cycAfter));
+    inject("host_cycle:off");
+    await sleep(500);
+
+    // ---- Closing a tab (S7-48) ----
+    const speeds = () => B.evaluate(() => send("peripherals.status").then((a) => ({ left: a.result.flippers.left.speed, right: a.result.flippers.right.speed })));
+    await clearSent(B);
+    await late.evaluate(() => userSet("flip.left", 60));
+    await B.evaluate(() => userSet("flip.right", 60));
+    await sleep(400);
+    const turning = await speeds();
+    const lateSent = await sentBy(late);
+    await late.evaluate(() => { window.__sent = []; });
+    await late.goto("about:blank");
+    await sleep(700);
+    const afterClose = await speeds();
+    check("closing a tab stops the flipper it started, and leaves the other tab's turning", turning.left > 0 && turning.right > 0 && afterClose.left === 0 && afterClose.right === turning.right, J({ turning, afterClose, lateSent: lateSent.slice(-2) }));
+    await late.goto(CONSOLE_URL, { waitUntil: "load" });
+    await reconnectTab(late);
+    await late.evaluate(() => userSet("flip.left", 60));
+    await sleep(400);
+    await clearSent(late);
+    await late.evaluate(() => disconnect());
+    await sleep(800);
+    const afterLeave = await speeds();
+    const leaveSent = (await sentBy(late)).map((x) => x.verb);
+    check("Disconnect does the same, and sends no stop", afterLeave.left === 0 && afterLeave.right === turning.right && leaveSent.length === 0, J({ afterLeave, leaveSent }));
+    await B.evaluate(() => stopMotion());
+    await sleep(300);
+    // Watching tabs closed mid-wait: the routine's flipper actions go on
+    setOllama({ mode: "stall" });
+    setWaiting({ first_s: [4, 4], gap_s: [2.5, 2.5], actions: ["wave", "flippers"] });
+    await reconnectTab(late);
+    const gone = await open(ctxL, "gone");
+    await ask(A, "Question with tabs closed");
+    await bothWait(true);
+    await gone.goto("about:blank");
+    await late.evaluate(() => disconnect());
+    const movedBy = () => B.evaluate(() => LOG.filter((e) => /^flipper\.(left|right)\.state/.test(e.text)).length);
+    const movedBefore = await movedBy();
+    const waved = await until(B, (n) => LOG.filter((e) => /^flipper\.right\.state/.test(e.text)).length > 0 && LOG.filter((e) => /^flipper\.(left|right)\.state/.test(e.text)).length >= n + 5, 9000, movedBefore);
+    await until(B, () => S.flip.left === 0 && S.flip.right === 0, 4000);
+    check("wait: closing or disconnecting a watching tab mid-wait leaves the routine's flipper actions on", waved, J({ movedBefore, after: await movedBy() }));
+    await endIt();
+    await gone.close();
+    // An older host: the stop is sent as before
+    const oldest = await open(ctxL, "oldest host", (p) => p.evaluateOnNewDocument(() => { window.__oldHost = "step1"; }));
+    await clearSent(oldest);
+    await oldest.evaluate(() => disconnect());
+    await sleep(300);
+    const oldSent = (await sentBy(oldest)).map((x) => x.verb);
+    check("a host without robot.stop_all still gets the stop when a tab leaves", J(oldSent) === J(["flipper.stop_all", "servo.hold.stop"]), J(oldSent));
+    await oldest.close();
+    await late.close();
+    await ctxL.close();
+    await A.evaluate(() => send("research.set", { waiting: false }));
+    setOllama({ mode: "normal", first_delay: 0 });
+    await sleep(300);
+    newLines();
 
     // The host restarts: the console reconnects by itself within 30 s, or goes to the Connect page
     await Promise.all([A, B].map(toChat));

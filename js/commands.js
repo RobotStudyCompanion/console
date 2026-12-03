@@ -2,11 +2,15 @@
 "use strict";
 
 // ---- Commands ----
-const ringParams = () => {
-    const k = S.ring.level / 100;
-    return { r: Math.round(S.ring.r * k), g: Math.round(S.ring.g * k), b: Math.round(S.ring.b * k) };
+const ringParams = ({ r, g, b, level } = S.ring) => {
+    const k = level / 100;
+    return { r: Math.round(r * k), g: Math.round(g * k), b: Math.round(b * k) };
 };
-const sendRing = () => send("ring.mode", S.ring.mode === "off" ? { mode: "off" } : { mode: S.ring.mode, params: Object.assign(ringParams(), { period_ms: 1500 }) });
+function sendRing() {
+    const own = ringLook(S.ring);
+    return send("ring.mode", S.ring.mode === "off" ? { mode: "off" } : { mode: S.ring.mode, params: Object.assign(ringParams(), { period_ms: 1500 }) })
+        .then((ack) => { if (ack?.ok) S.ringOwn = own; return ack; });
+}
 // Changing the colour while the ring is off turns it on, so you see the colour you picked
 function sendRingColour() {
     if (S.ring.mode === "off") S.ring.mode = "solid";
@@ -58,6 +62,8 @@ function stopEverything() {
 //   snap     a slider within this distance of 0 snaps to 0
 //   get/set  for a control that isn't a plain path in S
 //   off()    why it's unavailable right now: a reason for its tooltip, true for none, or false/"" when it's available
+// A new flipper speed or dead zone sends a flipper command while one turns, so a routine locks them too (S7-12)
+const flippersLocked = () => lockedBy("flipper.left", "flipper.right");
 const ringColour = { verb: "ring.mode", group: "ring", apply: sendRingColour };
 const mixerControl = (key) => ({ verb: "audio.mixer.set", keep: true, apply: () => setMixer(key), off: () => S.mic.missing.has(key) && "This robot's sound card has no such mixer control" });
 const CONTROLS = {
@@ -65,6 +71,7 @@ const CONTROLS = {
     "flip.right": { verb: "flipper.right", snap: 4, apply: () => sendFlip("right") },
     // A new flipper speed applies straight away to a flipper that is already turning
     "ui.speed": {
+        off: flippersLocked,
         apply: () => {
             saveUI();
             for (const id of ["left", "right"]) {
@@ -74,10 +81,21 @@ const CONTROLS = {
             }
         },
     },
-    "ui.dz.left": { apply: () => { saveUI(); if (S.flip.left) sendFlip("left"); } },
-    "ui.dz.right": { apply: () => { saveUI(); if (S.flip.right) sendFlip("right"); } },
+    "ui.dz.left": { off: flippersLocked, apply: () => { saveUI(); if (S.flip.left) sendFlip("left"); } },
+    "ui.dz.right": { off: flippersLocked, apply: () => { saveUI(); if (S.flip.right) sendFlip("right"); } },
     "cal.side": { verb: "servo.hold", off: () => S.cal.holding },
-    "cal.us": { verb: "servo.hold", off: () => !S.cal.holding, apply: () => { if (S.cal.holding) send("servo.hold", { id: S.cal.side, us: S.cal.us }); } },
+    "cal.us": {
+        verb: "servo.hold",
+        off: () => !S.cal.holding,
+        apply: () => {
+            if (!S.cal.holding) return;
+            const us = S.cal.us;
+            send("servo.hold", { id: S.cal.side, us }).then((ack) => {
+                if (ack?.ok) S.cal.heldUs = us;
+                else if (ack?.code === "PERIPHERAL_BUSY") robotSet("cal.us", S.cal.heldUs);
+            });
+        },
+    },
     "ring.mode": { verb: "ring.mode", group: "ring", apply: sendRing },
     "ring.r": ringColour,
     "ring.g": ringColour,
@@ -178,6 +196,10 @@ function applySnap(snap) {
 const resetTo = (part) => () => applySnap({ [part]: clone(DEFAULTS[part]) });
 // One reset per console section
 const RESET = { movement: stopMotion, light: resetTo("ring"), face: resetTo("face"), led: resetTo("led"), sound: resetTo("sound"), mic: resetTo("mic") };
+// The verbs that lock a section's reset, and with any of them presets and Reset everything, while a routine runs
+// (S7-12). The other resets are never locked.
+const RESET_VERB = { light: "ring.mode", face: "cyd.mood", led: "button_led" };
+const presetsLocked = () => lockedBy(...Object.values(RESET_VERB));
 // Reset everything is the Default preset with the flippers stopped
 function resetAll() {
     stopMotion();
@@ -195,11 +217,13 @@ function setPresetMenu(open) {
     if (!pop) return;
     if (open) pop.innerHTML = presetMenuHTML();
     pop.hidden = !open;
+    if (open) render();
     b.setAttribute("aria-expanded", String(open));
 }
 Object.assign(ACTIONS, {
-    presets: { run: () => setPresetMenu($("#presetPop").hidden) },
+    presets: { off: presetsLocked, run: () => setPresetMenu($("#presetPop").hidden) },
     applyPreset: {
+        off: presetsLocked,
         run: (arg) => {
             const p = arg === "default" ? { name: "Default", snap: clone(DEFAULTS) } : PRESETS[Number(arg)];
             setPresetMenu(false);
@@ -210,6 +234,7 @@ Object.assign(ACTIONS, {
         },
     },
     savePreset: {
+        off: presetsLocked,
         run: () => {
             $("#presetName").value = "";
             $("#presetErr").hidden = true;
@@ -220,6 +245,9 @@ Object.assign(ACTIONS, {
 });
 $("#presetForm").addEventListener("submit", (e) => {
     e.preventDefault();
+    // Opened before the routine started: its light and face can't end up in a preset
+    const locked = presetsLocked();
+    if (locked) { $("#presetErr").textContent = locked; $("#presetErr").hidden = false; return; }
     const name = $("#presetName").value.trim();
     if (!name) { $("#presetErr").textContent = "Give the preset a name."; $("#presetErr").hidden = false; $("#presetName").focus(); return; }
     const at = PRESETS.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
