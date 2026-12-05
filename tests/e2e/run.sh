@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the end-to-end checks: rsc-host's fake backend (from ../host) with a fake screen, the host's fake Ollama
-# (../host/tests/fake_ollama.py), this console on a local server, and e2e.js in a headless browser. Exit code 0
+# (../host/tests/fake_ollama.py, through ollama.py), this console on a local server, and e2e.js in a headless browser. Exit code 0
 # when every check passes.
 #
 #   tests/e2e/run.sh                 # host from ../host, ports 8798 (robot), 8124 (console), 8797 (fake Ollama)
@@ -38,8 +38,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The fake Ollama the host's chat talks to; e2e.js changes its mode through ctl/ollama.json
-PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$HOST_DIR/tests/fake_ollama.py" --port "$OLLAMA_PORT" --control "$RUN/ctl/ollama.json" > "$RUN/ollama.log" 2>&1 &
+# The fake Ollama the host's chat talks to; e2e.js changes its mode through ctl/ollama.json and reads the requests it
+# got in ctl/ollama_requests.jsonl (ollama.py)
+touch "$RUN/ctl/ollama_requests.jsonl"
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$HERE/ollama.py" "$HOST_DIR" "$RUN/ctl/ollama_requests.jsonl" --port "$OLLAMA_PORT" --control "$RUN/ctl/ollama.json" > "$RUN/ollama.log" 2>&1 &
 pids+=($!)
 # The host. When e2e.js kills it (to check reconnecting), it starts again at once, or once ctl/hold is removed.
 # It keeps its state folder, so its chats survive, as on the robot.

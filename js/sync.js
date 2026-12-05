@@ -144,15 +144,20 @@ function applySettings(d) {
     render();
 }
 // Research mode (research.status, research.changed) and its label in the top bar (L6, S3-52)
+// The participant box (Settings, js/research.js) follows the robot unless it holds a code not set yet.
 function applyResearch(d) {
-    const r = S.research;
+    const r = S.research, edited = r.known && r.draft.trim() !== r.participant;
     if (typeof d.measure === "boolean") r.measure = d.measure;
     if (typeof d.waiting === "boolean") r.waiting = d.waiting;
     if ("participant" in d) r.participant = d.participant || "";
     if (typeof d.log_ok === "boolean") r.logOk = d.log_ok;
     r.logError = d.log_error || "";
+    if ("log_file" in d) r.logFile = d.log_file || null;
+    if ("free_mb" in d) r.freeMb = typeof d.free_mb === "number" ? d.free_mb : null;
+    if (!edited) r.draft = r.participant;
     r.known = true;
     renderResearch();
+    render();
 }
 function renderResearch() {
     const r = S.research, chip = $("#tbResearch");
@@ -162,6 +167,7 @@ function renderResearch() {
     chip.textContent = `Research · ${stopped ? "log stopped" : r.participant || "no participant"}`;
     chip.title = stopped ? `Research mode is on, but the robot can't write its log${r.logError ? `: ${r.logError}` : ""}`
         : `Research mode: ${[r.measure && "measuring", r.waiting && "waiting feedback on"].filter(Boolean).join(", ")}`;
+    renderExport();
 }
 
 // ---- Events from the robot ----
@@ -210,6 +216,7 @@ const ON_EVENT = {
     "chat.done": (d) => chatDone(d),
     "chat.updated": (d) => chatUpdated(d),
     "chat.active": (d) => setActive(d.conversation_id ?? null),
+    "chat.file.deleted": (d) => fileDeleted(d),
     "robot.state": (d) => robotStateEvent(d),
 };
 const applyEvent = (topic, d) => ON_EVENT[topic]?.(d);

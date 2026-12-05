@@ -21,7 +21,8 @@ function robotState(host = "", port = 8765) {
         chat: chatState(),
         // The robot's settings (settings.get). draft is the system prompt as typed here, saved only with Save.
         settings: { known: false, prompt: "", defaultPrompt: "", draft: "", onboarding: true },
-        research: { known: false, measure: false, waiting: false, participant: "", logOk: true, logError: "" },
+        // Research mode (js/research.js). draft is the participant code as typed here, sent only with Set.
+        research: { known: false, measure: false, waiting: false, participant: "", draft: "", logOk: true, logError: "", logFile: null, freeMb: null },
     };
 }
 // The robot's chats as this console knows them (js/chat.js). openId is the chat shown, null for a new blank chat
@@ -31,6 +32,8 @@ function chatState() {
         known: false, available: true, reason: "", list: [], activeId: null,
         openId: null, msgs: [], more: false, loading: false,
         state: "idle", turn: null, done: new Map(), error: "", sending: false, stopping: false, paging: false,
+        // What the robot reads in the chat on screen (chat.get's pinned, FA2d): {file_ids, read_chars, total_chars}
+        pinned: null,
     };
 }
 // The rest is this browser's own: the page and the layout

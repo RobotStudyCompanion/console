@@ -27,6 +27,8 @@
 <script defer src="js/robot.js"></script>
 <script defer src="js/console-page.js"></script>
 <script defer src="js/chat.js"></script>
+<script defer src="js/files.js"></script>
+<script defer src="js/research.js"></script>
 <script defer src="js/connect.js"></script>
 <script defer src="js/shell.js"></script>
 <script defer src="js/actions.js"></script>
@@ -127,6 +129,7 @@
                             <h2 id="chatTitle"></h2>
                             <button type="button" class="icon-btn chat-new" data-act="newChat" aria-label="New chat" title="New chat"><svg class="ic"><use href="#i-plus"/></svg></button>
                         </div>
+                        <p class="chat-pin" id="chatPin" role="status" hidden></p>
                         <div class="chat-scroll" id="chatScroll"><div class="chat-msgs" id="chatMsgs" aria-live="polite"></div></div>
                         <form class="composer" id="composer">
                             <p class="form-err" id="chatErr" role="alert" hidden></p>
@@ -171,6 +174,30 @@
                             </div>
                             <p class="hint">Saving changes how the robot answers, for everyone.</p>
                             <label class="switch-row" for="setOnboarding" data-field="settings.onboarding"><span>Show the welcome (onboarding) on first start</span><input type="checkbox" role="switch" id="setOnboarding" data-k="settings.onboarding"><span class="switch" aria-hidden="true"></span></label>
+                        </section>
+                        <section class="card" aria-labelledby="setResearchH">
+                            <h2 id="setResearchH">Research</h2>
+                            <p class="hint">Saved on the robot and used by every console. The log holds timings and ids, never chat text.</p>
+                            <label class="switch-row" for="setMeasure" data-field="research.measure"><span>Measure timings (research log)</span><input type="checkbox" role="switch" id="setMeasure" data-k="research.measure"><span class="switch" aria-hidden="true"></span></label>
+                            <label class="switch-row" for="setWaiting" data-field="research.waiting"><span>Waiting feedback while an answer loads</span><input type="checkbox" role="switch" id="setWaiting" data-k="research.waiting"><span class="switch" aria-hidden="true"></span></label>
+                            <p class="form-err" id="researchErr" role="alert" hidden></p>
+                            <div class="field" data-field="research.draft">
+                                <label for="setParticipant">Participant code</label>
+                                <div class="row nowrap">
+                                    <input class="input" type="text" id="setParticipant" data-k="research.draft" maxlength="16" autocomplete="off" spellcheck="false" placeholder="None, e.g. P07">
+                                    <button type="button" class="btn" data-act="setParticipant">Set</button>
+                                </div>
+                            </div>
+                            <p class="form-err" id="participantErr" role="alert" hidden></p>
+                            <p class="hint">Letters, digits, - and _, up to 16. A new code starts a new chat on the robot; empty clears it. The robot forgets it when it restarts.</p>
+                            <p class="research-log" data-slot="researchLog" role="status"></p>
+                            <div class="export" id="exportRow" hidden>
+                                <div class="row"><button type="button" class="btn" id="exportBtn" data-act="exportAll"><svg class="ic"><use href="#i-dl"/></svg>Export timings and chats</button></div>
+                                <progress id="exportBar" max="1" value="0" hidden></progress>
+                                <p class="hint" id="exportNote" role="status" hidden></p>
+                                <p class="form-err" id="exportErr" role="alert" hidden></p>
+                                <p class="hint">One zip with every participant's timings, every chat and every file on the robot.</p>
+                            </div>
                         </section>
                         <section class="card" aria-labelledby="setChatsH">
                             <h2 id="setChatsH">Chats on the robot</h2>

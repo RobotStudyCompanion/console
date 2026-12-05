@@ -75,8 +75,10 @@ function chatTurn(d) {
     c.activeId = d.conversation_id;
     if (follow && c.openId !== d.conversation_id) showChat(d.conversation_id);
     if (c.openId === d.conversation_id && !c.msgs.some((m) => isUser(m) && m.turn_id === d.turn_id)) {
-        c.msgs.push({ turn_id: d.turn_id, role: "user", text: d.text || "", source: d.source, local: true });
+        c.msgs.push({ turn_id: d.turn_id, role: "user", text: d.text || "", source: d.source, files: Array.isArray(d.files) ? d.files : [], local: true });
     }
+    // A question with files can change what the robot reads (FA2a): its pin line is read again
+    if (c.openId === d.conversation_id && Array.isArray(d.files) && d.files.length) loadOpen({ quiet: true });
     chatChanged();
 }
 function chatDelta(d) {
@@ -144,7 +146,7 @@ function askResync(why) {
 // Moves this console to chat id (null: a blank new chat) without reading it
 function moveTo(id) {
     const c = S.chat;
-    Object.assign(c, { openId: id, msgs: [], more: false, error: "", loading: false, paging: false });
+    Object.assign(c, { openId: id, msgs: [], more: false, error: "", loading: false, paging: false, pinned: null });
 }
 function showChat(id) {
     moveTo(id);
@@ -226,6 +228,7 @@ async function loadOpen(opts = {}) {
     const has = (m) => rows.some((x) => x.turn_id === m.turn_id && isUser(x) === isUser(m));
     c.msgs = rows.concat(c.msgs.filter((m) => m.local && !has(m)));
     c.more = !!r.more;
+    c.pinned = r.pinned && typeof r.pinned === "object" ? r.pinned : null;
     for (const d of c.done.values()) if (d.conversation_id === id) applyDone(c.msgs, d);
     const st = r.streaming;
     if (st && st.turn_id && !c.done.has(st.turn_id)) {
@@ -255,7 +258,6 @@ async function loadOlder() {
 
 // ---- Drawing ----
 const fmtSize = (b) => b < 1024 ? `${b} B` : b < 1048576 ? `${Math.round(b / 1024)} KB` : `${(b / 1048576).toFixed(1)} MB`;
-const fileChip = (f, i) => `<span class="file-chip"><svg class="ic"><use href="#i-file"/></svg><span class="fn">${esc(f.name)}</span><small>${fmtSize(f.size)}</small>${i == null ? "" : `<button type="button" class="icon-btn sm" data-act="unattach:${i}" aria-label="Remove ${esc(f.name)}"><svg class="ic"><use href="#i-x"/></svg></button>`}</span>`;
 const via = (icon, text) => `<span class="via"><svg class="ic"><use href="#${icon}"/></svg>${text}</span>`;
 const DOTS = '<span class="dots" aria-label="Thinking"><i></i><i></i><i></i></span>';
 
@@ -285,7 +287,7 @@ function replyHTML(m, live) {
     return `<div class="msg ai" data-turn="${esc(m.turn_id || "")}" data-status="${esc(m.status || "")}">${m.source === "voice" ? via("i-speaker", "Read aloud by the robot") : ""}${md(m.text || "")}${note}</div>`;
 }
 function msgHTML(m) {
-    if (isUser(m)) return `<div class="msg user" data-turn="${esc(m.turn_id || "")}">${m.source === "voice" ? via("i-mic", "Spoken") : ""}<p>${esc(m.text || "").replace(/\n/g, "<br>")}</p></div>`;
+    if (isUser(m)) return `<div class="msg user" data-turn="${esc(m.turn_id || "")}">${m.source === "voice" ? via("i-mic", "Spoken") : ""}${filesHTML(m)}<p>${esc(m.text || "").replace(/\n/g, "<br>")}</p></div>`;
     const t = S.chat.turn;
     return replyHTML(m, !!t && m.turn_id === t.turn_id);
 }
@@ -393,6 +395,7 @@ function renderChat(opts = {}) {
     const c = S.chat, sc = $("#chatScroll"), box = $("#chatMsgs");
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60, fromBottom = sc.scrollHeight - sc.scrollTop;
     $("#chatTitle").textContent = c.openId ? c.list.find((x) => x.id === c.openId)?.title || "Chat" : "New chat";
+    renderPin();
     const html = messagesHTML();
     if (box._html !== html) { box._html = html; box.innerHTML = html; }
     if (opts.keepPlace) sc.scrollTop = sc.scrollHeight - fromBottom;
@@ -405,19 +408,20 @@ $("#chatScroll").addEventListener("scroll", () => { if ($("#chatScroll").scrollT
 // ---- The composer ----
 // Send and Stop follow the robot, not this console's own request: while the robot answers, every console shows Stop
 // and can stop it, and nobody can send (C1, C4, S3-49). The mic and attach buttons stay hidden until the robot has
-// their verbs: chat.listen comes with voice in step 6; files come in step 4, which names their verb (S3-46).
-const ATTACH_VERB = null;
-let chatVoice = null, chatFiles = [];
+// their verbs: chat.listen comes with voice in step 6; files (js/files.js) with chat.file.delete (step 4). Send
+// waits while a picked file is still uploading.
+let chatVoice = null;
 function renderComposer() {
     const c = S.chat, b = $("#chatSend"), ta = $("#chatInput"), listening = !!chatVoice;
     const can = C.connected && hasChat() && c.available, busy = answering();
     b.innerHTML = busy ? `<svg class="ic"><use href="#i-stop"/></svg><span>${c.stopping ? "Stopping" : "Stop"}</span>` : '<svg class="ic"><use href="#i-send"/></svg><span>Send</span>';
     b.classList.toggle("primary", !busy);
-    b.disabled = !can || listening || (busy ? !supports("chat.stop") || c.stopping : c.sending);
-    b.title = busy ? "Stop the robot's answer" : "";
+    b.disabled = !can || listening || (busy ? !supports("chat.stop") || c.stopping : c.sending || uploading());
+    b.title = busy ? "Stop the robot's answer" : !busy && uploading() ? "Waiting for the files to upload" : "";
     ta.disabled = !can || busy;
     ta.placeholder = C.connected && S.robot.verbs.size && !hasChat() ? "This robot's software has no chat yet"
-        : c.known && !c.available ? "Chat isn't available on this robot" : busy ? "The robot is answering" : "Ask your study companion…";
+        : c.known && !c.available ? "Chat isn't available on this robot" : busy ? "The robot is answering"
+        : picked.length ? "Ask something about the file" : "Ask your study companion…";
     ta.hidden = listening;
     $("#chatErr").textContent = c.error;
     $("#chatErr").hidden = !c.error;
@@ -430,34 +434,35 @@ function renderComposer() {
     const label = listening ? "Stop listening and send" : "Talk to the robot";
     mic.setAttribute("aria-label", label);
     mic.title = label;
-    $('[data-act="attach"]').hidden = !(ATTACH_VERB && S.robot.verbs.has(ATTACH_VERB));
-}
-function renderFiles() {
-    const fbox = $("#fileChips");
-    fbox.hidden = chatFiles.length === 0;
-    fbox.innerHTML = chatFiles.map((f, i) => fileChip(f, i)).join("");
+    const clip = $('[data-act="attach"]');
+    clip.hidden = !hasFiles();
+    clip.disabled = !can || busy || listening || picked.length >= FILES_PER_QUESTION;
+    renderFiles();
 }
 // The question shows when the robot's chat.turn arrives, in every console including this one (S3-48). If the
 // robot refuses it, the text stays in the box.
 async function sendChat() {
     const c = S.chat, ta = $("#chatInput"), text = ta.value.trim();
-    if (!text || answering() || c.sending) return;
+    if (!text || answering() || c.sending || uploading()) return;
     c.sending = true;
     c.error = "";
     renderComposer();
-    const args = { text };
+    const args = { text }, fileIds = picked.filter((f) => f.state === "done").map((f) => f.id);
     if (c.openId) args.conversation_id = c.openId;
+    if (fileIds.length) args.file_ids = fileIds;
     const a = await send("chat.send", args);
     if (S.chat !== c) return;
     c.sending = false;
     if (a?.ok) {
         if (ta.value.trim() === text) { ta.value = ""; ta.style.height = "auto"; }
+        sentFiles(fileIds);
         // "+" then send: the new chat is this console's, even if its chat.turn hasn't arrived yet
         const id = a.result?.conversation_id;
         if (!c.openId && id) moveTo(id);
     } else {
         c.error = !a ? "Not sent: the connection to the robot closed."
             : a.code === "PERIPHERAL_BUSY" ? "Not sent: the robot is answering."
+            : a.code === "BAD_FILE" ? "Not sent: the robot doesn't have one of the attached files any more. Remove it and attach it again."
             : `Not sent: ${a.message || a.code}`;
     }
     chatChanged();
@@ -481,12 +486,6 @@ $("#chatInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!answering()) $("#composer").requestSubmit(); }
 });
 $("#chatInput").addEventListener("input", (e) => { const t = e.target; t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 140) + "px"; });
-$("#fileInput").addEventListener("change", (e) => {
-    for (const f of e.target.files) chatFiles.push({ name: f.name, size: f.size });
-    e.target.value = "";
-    renderFiles();
-    $("#chatInput").focus();
-});
 
 // ---- Voice (step 6) ----
 // listenOnRobot() is the swap point for voice: the robot listens with its own microphone. Until rsc-host has
@@ -584,7 +583,5 @@ Object.assign(ACTIONS, {
     closeConfirm: { run: () => { $("#confirmBg").hidden = true; confirmRun = null; } },
     savePrompt: { verb: "settings.set", off: () => !S.settings.known || S.settings.draft === shownPrompt(), run: (arg, el) => savePrompt(el) },
     resetPrompt: { verb: "settings.set", off: () => !S.settings.known || (promptIsDefault() && S.settings.draft === S.settings.defaultPrompt), run: (arg, el) => resetPrompt(el) },
-    attach: { run: () => $("#fileInput").click() },
-    unattach: { run: (arg) => { chatFiles.splice(Number(arg), 1); renderFiles(); } },
     voice: { run: () => (chatVoice ? endVoice(false) : startVoice()) },
 });
