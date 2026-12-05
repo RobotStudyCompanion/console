@@ -53,10 +53,23 @@ const EYES = {
     IDLE1: { l: [0, 0, 0, 30, 45], r: [0, 0, 0, 15, 30] },
     IDLE2: { l: [0, 0, 0, 15, 30], r: [0, 0, 0, 30, 45] },
     IDLE3: [35, 35, 0, 0, 45],
+    THINKING: [0, 0, 0, 30, 45],
 };
-// The screen shows these by itself (cycling, or its idle animation), so they're drawn but have no buttons
-const IDLE_MOODS = [["IDLE1", "Idle 1"], ["IDLE2", "Idle 2"], ["IDLE3", "Idle 3"]];
-const moodName = (m) => ([...MOODS, ...IDLE_MOODS].find(([v]) => v === m) || [m, m])[1];
+// The screen shows these by itself (cycling, or its idle animation) or for the waiting routine (THINKING, S7-02a), so
+// they're drawn but have no buttons
+const OTHER_MOODS = [["IDLE1", "Idle 1"], ["IDLE2", "Idle 2"], ["IDLE3", "Idle 3"], ["THINKING", "Thinking"]];
+const moodName = (m) => ([...MOODS, ...OTHER_MOODS].find(([v]) => v === m) || [m, m])[1];
+
+// THINKING (S7-17, S7-19): the normal eyes jump between four corners, clockwise from top left, and stop at each one.
+// The corners, in the screen's pixels, and the time per corner are the firmware's (../CYD/src/FaceRenderer.cpp,
+// THINKING_X, THINKING_Y and THINKING_CORNER_MS); the spring that moves the eyes is its eye library's
+// (CANVAS_STIFFNESS, CANVAS_DAMPING). Changing them there needs the same change here.
+const THINKING = { corners: [[-20, -14], [20, -14], [20, 14], [-20, 14]], cornerMs: 1200, stiffness: 140, damping: 18 };
+// One of the screen's pixels in the robot drawing: an eye of 45 is 52.5 px on the screen and 22 in the drawing
+const LOOK_SCALE = 22 / 52.5;
+
+// The ring's rainbow (S7-43), only drawn, never picked: one turn in this time, at this brightness (of 255)
+const RAINBOW = { period: 2500, level: 150 };
 
 // Flipper buttons spin at one of these speeds, in percent of the usable range
 const SPEEDS = { slow: 30, medium: 60, fast: 100 };

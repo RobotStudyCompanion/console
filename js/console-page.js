@@ -58,11 +58,13 @@ function paintRange(el) {
 
 // ---- render(): the page from S ----
 // Parts of the page rebuilt from S, by their data-slot
-const SLOTS = { testResult, calStored, diag: (el) => diagHTML(el.dataset.sec), quick: quickHTML };
+const SLOTS = { routineLine, testResult, calStored, diag: (el) => diagHTML(el.dataset.sec), quick: quickHTML };
 // Why a control or button can't be used now: null when it can, otherwise its tooltip ("" for none).
-// A verb this robot's daemon doesn't have disables it instead of letting it fail.
+// A verb this robot's daemon doesn't have, or that the running routine locks, disables it instead of letting it fail.
 function whyOff(verb, off) {
     if (verb && !supports(verb)) return `This robot's rsc-host doesn't have ${verb}`;
+    const locked = verb && lockedBy(verb);
+    if (locked) return locked;
     const r = off?.();
     return r ? (typeof r === "string" ? r : "") : null;
 }
@@ -96,7 +98,7 @@ function render() {
     for (const b of $$("[data-act]")) {
         const [name, arg] = parseAct(b.dataset.act), rule = ACTIONS[name];
         if (!rule || !(rule.verb || rule.off)) continue;
-        const why = whyOff(typeof rule.verb === "function" ? rule.verb(arg) : rule.verb, rule.off);
+        const why = whyOff(typeof rule.verb === "function" ? rule.verb(arg) : rule.verb, rule.off && (() => rule.off(arg)));
         b.disabled = why != null;
         setTip(b, why);
     }
@@ -162,7 +164,8 @@ const selftestBusy = () => (answering() ? "The test can't run while the robot is
     : "The test can't run: the speaker or microphone is in use.");
 Object.assign(ACTIONS, {
     sel: { run: (arg) => selectPart(arg) },
-    flip: { run: (arg) => { const [id, dir] = arg.split(":"); userSet("flip." + id, Number(dir) * SPEEDS[S.ui.speed]); } },
+    // Stop is never locked (S7-09)
+    flip: { verb: (arg) => { const [id, dir] = arg.split(":"); return dir === "0" ? "" : "flipper." + id; }, run: (arg) => { const [id, dir] = arg.split(":"); userSet("flip." + id, Number(dir) * SPEEDS[S.ui.speed]); } },
     stopAll: { verb: () => (hasStopAll() ? "robot.stop_all" : "flipper.stop_all"), run: (arg, el) => { stopping(el, stopEverything()); render(); } },
     ringColour: { verb: "ring.mode", run: (arg) => userSet("ring.hex", rgbHex(...arg.split(",").map(Number))) },
     mood: { verb: "cyd.mood", run: (arg) => { setMood(arg); render(); } },
@@ -196,7 +199,7 @@ Object.assign(ACTIONS, {
         run: () => {
             S.cal.holding = true;
             send("servo.hold", { id: S.cal.side }).then((ack) => {
-                if (ack?.ok && typeof ack.result?.holding_us === "number") S.cal.us = ack.result.holding_us;
+                if (ack?.ok && typeof ack.result?.holding_us === "number") S.cal.us = S.cal.heldUs = ack.result.holding_us;
                 else S.cal.holding = false;
                 render();
             });
@@ -220,6 +223,6 @@ Object.assign(ACTIONS, {
             render();
         }),
     },
-    reset: { run: (arg) => { RESET[arg]?.(); render(); } },
-    resetAllGo: { run: () => { resetAll(); $("#resetBg").hidden = true; render(); } },
+    reset: { off: (arg) => lockedBy(RESET_VERB[arg]), run: (arg) => { RESET[arg]?.(); render(); } },
+    resetAllGo: { off: presetsLocked, run: () => { resetAll(); $("#resetBg").hidden = true; render(); } },
 });

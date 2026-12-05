@@ -28,6 +28,27 @@ const RING_PTS = (() => {
 const ringLeds = (cls, front) => RING_PTS.map((p, i) => (p.y >= RING_CY) === front
     ? `<rect class="${cls}" data-i="${i}" x="-3" y="-1.4" width="6" height="2.8" rx="0.7" transform="translate(${p.x.toFixed(1)} ${p.y.toFixed(1)}) rotate(${p.rot.toFixed(1)})"/>` : "").join("");
 let blinkUntil = 0;
+// Where the eyes look, in the screen's pixels, and how fast they move. Only THINKING moves them; the console doesn't
+// know the screen's own look direction. thinkingFrom: when cyd.state began to say THINKING.
+const look = { x: 0, y: 0, vx: 0, vy: 0 };
+let thinkingFrom = 0;
+function lookTarget(t) {
+    if (S.face.mood !== "THINKING") return [0, 0];
+    return THINKING.corners[reduced ? 0 : Math.floor(Math.max(0, t - thinkingFrom) / THINKING.cornerMs) % THINKING.corners.length];
+}
+// The screen's spring, in steps small enough for a slow browser
+function moveEyes(t, dt) {
+    const [tx, ty] = lookTarget(t);
+    if (reduced) { Object.assign(look, { x: tx, y: ty, vx: 0, vy: 0 }); return; }
+    const steps = Math.ceil(dt / 0.008), h = dt / steps;
+    for (let i = 0; i < steps; i++) {
+        look.vx += ((tx - look.x) * THINKING.stiffness - look.vx * THINKING.damping) * h;
+        look.vy += ((ty - look.y) * THINKING.stiffness - look.vy * THINKING.damping) * h;
+        look.x += look.vx * h;
+        look.y += look.vy * h;
+    }
+    if (Math.abs(tx - look.x) + Math.abs(ty - look.y) < 0.1 && Math.abs(look.vx) + Math.abs(look.vy) < 1) Object.assign(look, { x: tx, y: ty, vx: 0, vy: 0 });
+}
 // What the drawing's screen shows for a face state: [mood to draw, faded, label]
 function faceShown({ mood, cycle, reports }) {
     if (cycle && !reports) return ["NEUTRAL", true, "Cycling moods"];
@@ -95,12 +116,16 @@ function drawRobot(t = performance.now()) {
     const svg = $("#consoleRoot svg.robot");
     if (!svg) return;
     // Each LED glows in the ring's colour; brightness shows as how strongly. Spin runs a bright spot with a tail round the ring.
-    const mode = S.ring.mode, on = mode !== "off", col = `rgb(${S.ring.r} ${S.ring.g} ${S.ring.b})`;
-    let level = on ? 0.3 + 0.7 * S.ring.level / 100 : 0;
+    // Rainbow has all the colours at once, turning the same way.
+    const mode = S.ring.mode, on = mode !== "off", rainbow = mode === "rainbow";
+    const turned = reduced ? 0 : t / RAINBOW.period;
+    let level = on ? 0.3 + 0.7 * (rainbow ? RAINBOW.level / 255 : S.ring.level / 100) : 0;
     if (on && !reduced && mode === "pulse") level *= 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(t / 1500 * 2 * Math.PI));
     const head = (t / 1500 % 1) * RING_N;
     svg.querySelectorAll(".rb-px-glow, .rb-px").forEach((el) => {
         const i = Number(el.dataset.i);
+        const hue = (((i / RING_N - turned) % 1) + 1) % 1 * 360;
+        const col = rainbow ? `hsl(${hue.toFixed(0)} 100% 50%)` : `rgb(${S.ring.r} ${S.ring.g} ${S.ring.b})`;
         let b = level;
         if (on && mode === "spin" && !reduced) b *= Math.max(0.12, 1 - ((head - i + RING_N) % RING_N) / 4);
         if (el.classList.contains("rb-px-glow")) {
@@ -116,13 +141,21 @@ function drawRobot(t = performance.now()) {
     drawFlipper(svg.querySelector("#rbFlipR"), reduced ? S.flip.right * 0.8 : flipAngle.r);
     // The face the screen reports. A screen that cycles without reporting picks each mood and its timing itself,
     // so the drawing says it's cycling rather than showing a face that would be out of step.
-    const [mood, faded, label] = faceShown(S.face);
+    // The screen doesn't cycle during the waiting routine, so the label goes until it ends (S7-49).
+    const [mood, faded, name] = faceShown(S.face), label = name === "Cycling" && S.routine?.name === "waiting" ? "" : name;
     const blinking = t < blinkUntil, eyes = svg.querySelector("#rbEyes"), key = [mood, faded, label, blinking].join();
     if (eyes.dataset.key !== key) {
         eyes.dataset.key = key;
         const drawn = eyesSVG(mood, "rb", "rb-face", blinking);
         eyes.innerHTML = (faded ? `<g opacity="0.35">${drawn}</g>` : drawn) +
             (label ? `<text class="rb-cycle" x="180" y="194" text-anchor="middle">${label}</text>` : "");
+        eyes.dataset.look = "";
+    }
+    // Only the eyes move, not the label; each eye's clip moves with it
+    const at = look.x || look.y ? `translate(${(look.x * LOOK_SCALE).toFixed(2)} ${(look.y * LOOK_SCALE).toFixed(2)})` : "";
+    if ((eyes.dataset.look || "") !== at) {
+        eyes.dataset.look = at;
+        eyes.querySelectorAll(".rb-face").forEach((el) => (at ? el.setAttribute("transform", at) : el.removeAttribute("transform")));
     }
     // The same fades the robot runs: pulse a quick symmetric fade, breathe a slow one that rises faster than it falls
     const m = S.led.mode;
@@ -148,6 +181,7 @@ function robotLoop(t) {
     const dt = Math.min(0.1, (t - lastT) / 1000);
     lastT = t;
     if (S.view === "console") {
+        moveEyes(t, dt);
         if (!reduced) { flipAngle.l += S.flip.left / 100 * 240 * dt; flipAngle.r += S.flip.right / 100 * 240 * dt; }
         drawRobot(t);
     }

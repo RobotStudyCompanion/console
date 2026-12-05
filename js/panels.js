@@ -26,7 +26,7 @@ const SECTIONS = [
     { id: "light", name: "Light ring", render: () => `<div class="stack">
         ${seg("ring.mode", "Pattern", RING_MODES)}
         <div class="field"><span class="field-label">Colour</span><div class="swatches">${SWATCHES.map(([n, r, g, b]) =>
-            `<button type="button" class="swatch" data-act="ringColour:${r},${g},${b}" style="--sw: rgb(${r} ${g} ${b})" aria-label="${n}" title="${n}"></button>`).join("")}<label class="swatch pick" title="Any colour"><input type="color" data-k="ring.hex" value="${ringHex()}" aria-label="Pick any colour"></label></div></div>
+            `<button type="button" class="swatch" data-act="ringColour:${r},${g},${b}" style="--sw: rgb(${r} ${g} ${b})" aria-label="${n}" title="${n}"></button>`).join("")}<label class="swatch pick" data-field="ring.hex" title="Any colour"><input type="color" data-k="ring.hex" value="${ringHex()}" aria-label="Pick any colour"></label></div></div>
         ${box(slider("ring.r", "Red", { min: 0, max: 255, step: 1 }), slider("ring.g", "Green", { min: 0, max: 255, step: 1 }), slider("ring.b", "Blue", { min: 0, max: 255, step: 1 }),
             slider("ring.level", "Brightness", { min: 5, max: 100, step: 1, unit: "%" }))}
         ${adv("light", checks(

@@ -21,7 +21,7 @@ const wide = matchMedia("(min-width: 1100px)");
 // Every button with data-act="name" or data-act="name:arg" runs ACTIONS[name].run(arg, button).
 // Each file adds the actions it owns. Optional rules, checked by render():
 //   verb: the verb the button needs (a string, or a function of arg); without it the button is disabled
-//   off():  a reason the button is unavailable right now ("" or nothing when it is available)
+//   off(arg):  a reason the button is unavailable right now ("" or nothing when it is available)
 const ACTIONS = {};
 const parseAct = (a) => { const i = a.indexOf(":"); return i < 0 ? [a, ""] : [a.slice(0, i), a.slice(i + 1)]; };
 

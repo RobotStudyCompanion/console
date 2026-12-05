@@ -291,6 +291,8 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 
 /* ---- Console: robot beside the selected part ---- */
 #pageConsole { container-type: inline-size; }
+/* Empty but always there, so screen readers announce the line when a routine starts (S7-12) */
+.routine-line p { max-width: 1160px; margin: 0 auto 14px; padding: 8px 14px; background: var(--warn-soft); color: var(--warn); border-radius: var(--r-sm); font-size: 13px; font-weight: 550; }
 .robotwrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: 20px; max-width: 1160px; margin: 0 auto; align-items: start; }
 @container (max-width: 780px) {
     .robotwrap { grid-template-columns: minmax(0, 1fr); }
@@ -319,6 +321,7 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .pop { position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 25; width: 270px; max-width: calc(100vw - 48px); display: flex; flex-direction: column; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--line-strong); border-radius: var(--r); box-shadow: 0 14px 36px var(--shadow); }
 .pop-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--r-sm); background: transparent; cursor: pointer; text-align: left; font-size: 13.5px; }
 .pop-item:hover { background: var(--panel-hi); }
+.pop-item:disabled, .expr button:disabled, .swatch:disabled, .swatch.is-off { opacity: 0.45; cursor: not-allowed; }
 .pop-item .ic { width: 16px; height: 16px; color: var(--fg-dim); }
 .rb-body { fill: var(--rsc-body); stroke: var(--rsc-body-line); stroke-width: 1.5; }
 /* Ring LEDs: dim under the hood when off, lit in the ring's colour from drawRobot() */
