@@ -19,6 +19,12 @@ const inject = (...lines) => fs.appendFileSync(path.join(CTL, "inject"), lines.j
 const setPower = (mode) => fs.writeFileSync(path.join(CTL, "power"), mode);
 // The fake Ollama (../host/tests/fake_ollama.py) reads this on every request
 const setOllama = (settings) => fs.writeFileSync(path.join(CTL, "ollama.json"), JSON.stringify(settings));
+// The fake speech services (../host/tests/fake_wyoming.py) read this on every request; settings left out are normal
+const setVoice = ({ stt = {}, tts = {} } = {}) => fs.writeFileSync(path.join(CTL, "wyoming.json"),
+    JSON.stringify({ stt: { mode: "normal", text: SPOKEN, ...stt }, tts: { mode: "normal", seconds: 0.2, ...tts } }));
+const SPOKEN = "What is photosynthesis?";
+// What the fake microphone hears: quiet, talk or question (harness.py)
+const setMic = (mode) => fs.writeFileSync(path.join(CTL, "mic"), mode);
 // Every question the robot sent the fake Ollama, oldest first (tests/e2e/ollama.py writes them)
 const ollamaRequests = () => fs.readFileSync(path.join(CTL, "ollama_requests.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 // Kills the fake robot's host; run.sh starts it again at once, or after `downMs` (ctl/hold)
@@ -104,6 +110,16 @@ const chatView = () => {
         err: document.querySelector("#chatErr").hidden ? "" : document.querySelector("#chatErr").textContent,
         empty: document.querySelector("#chatMsgs .chat-empty")?.textContent.trim() || "",
     };
+};
+// What a tab's composer shows of a voice question (step 6)
+const voiceView = () => {
+    const t = (s) => { const e = document.querySelector(s); return e.hidden ? "" : e.textContent.trim(); };
+    const mic = document.querySelector("#micBtn"), ta = document.querySelector("#chatInput");
+    return { mic: !mic.hidden, micOff: mic.disabled, micOn: mic.classList.contains("rec"), micTip: mic.title, state: t("#voiceState"), box: !ta.hidden, boxOff: ta.disabled, typed: ta.value,
+        button: document.querySelector("#chatSend").textContent.trim(), buttonOff: document.querySelector("#chatSend").disabled, note: t("#chatNote"),
+        noteErr: document.querySelector("#chatNote").classList.contains("form-err"), err: t("#chatErr"), msgs: document.querySelectorAll("#chatMsgs .msg").length,
+        user: document.querySelector("#chatMsgs .msg.user")?.textContent.trim() || "", ai: document.querySelector("#chatMsgs .msg.ai")?.textContent.trim() || "",
+        live: !!document.querySelector("#chatMsgs [data-live]") };
 };
 const lastAi = (v) => v.ais[v.ais.length - 1] || {};
 // What the console says for a failed answer, by reason (REASONS in js/chat.js)
@@ -390,8 +406,7 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await sleep(300);
     let ca = await cv(A), cb = await cv(B);
     check("chat: a robot without chats opens a blank new chat in every tab", ca.openId === null && cb.openId === null && ca.title === "New chat" && ca.empty !== "", J({ ca, cb }));
-    check("chat: the mic button is hidden; the attach button shows (the robot has chat.file.delete, step 4)",
-        await A.evaluate(() => document.querySelector("#micBtn").hidden && !document.querySelector('[data-act="attach"]').hidden));
+    check("chat: the attach button shows (the robot has chat.file.delete, step 4)", await A.evaluate(() => !document.querySelector('[data-act="attach"]').hidden));
 
     // A question from A: both tabs show it once, and the same answer streaming in, then the whole answer
     setOllama({ mode: "slow", slow_delay: 0.35 });
@@ -906,6 +921,318 @@ print(json.dumps(out))`, zpath], { encoding: "utf8" }));
     check("Stop all on a host without robot.stop_all sends flipper.stop_all, as before", sentOld.includes("flipper.stop_all") && !sentOld.includes("robot.stop_all"), J(sentOld));
     await B.evaluate(() => { S.robot.verbs.add("robot.stop_all"); render(); });
     setOllama({ mode: "normal" });
+
+    // ---- Voice with the robot's own code (step 6): its fake microphone and the host's fake speech services ----
+    const voiceIn = (p) => p.evaluate(voiceView);
+    const bothUntil = (state, ms = 8000) => Promise.all([A, B].map((p) => until(p, (s) => S.chat.state === s, ms, state)));
+    const bothIdle = (ms) => Promise.all([A, B].map((p) => idle(p, ms)));
+    const spokenOf = (v) => v.users.filter((t) => t.startsWith("Spoken")).length;
+    const pressTalk = (p) => clickSel(p, "#micBtn");
+    let va, vb;
+    await Promise.all([A, B].map(toChat));
+    await A.evaluate(() => ACTIONS.newChat.run());
+    check("voice: the talk button shows on a robot with chat.listen", (await voiceIn(A)).mic && (await voiceIn(B)).mic);
+
+    // A starts from a blank chat, B ends it
+    setVoice({ tts: { seconds: 1.5 } });
+    setOllama({ mode: "slow", slow_delay: 0.1 });
+    setMic("talk");
+    await pressTalk(A);
+    const listening = (await bothUntil("listening")).every(Boolean);
+    await sleep(1600);
+    va = await voiceIn(A); vb = await voiceIn(B);
+    check("voice: A's click: both tabs show Listening with the talk button active", listening && [va, vb].every((v) => v.state === "Listening…" && v.micOn && !v.micOff && v.button === "Stop"), J({ va, vb }));
+    // The sound test is refused while the robot listens (V9)
+    await B.evaluate(() => { go("console"); selectPart("sound"); document.querySelector('[data-act="runTest"]').click(); });
+    await until(B, () => !S.sound.running, 5000);
+    const testBusy = await B.evaluate(() => { const t = document.querySelector('[data-slot="testResult"]').textContent; S.sound.error = ""; go("chat"); return t; });
+    check("voice: the sound test is refused while the robot listens, in words", /listening or answering/.test(testBusy) && (await voiceIn(A)).state === "Listening…", testBusy);
+    await pressTalk(B);
+    const speaking = (await bothUntil("speaking", 15000)).every(Boolean);
+    va = await voiceIn(A); vb = await voiceIn(B);
+    check("voice: B's click ends it; the answer is then spoken, shown as Speaking with Stop in both", speaking && [va, vb].every((v) => v.state === "Speaking…" && v.button === "Stop" && !v.box), J({ va, vb }));
+    await bothUntil("idle", 30000);
+    await bothIdle(5000);
+    ca = await cv(A); cb = await cv(B);
+    check("voice: the fake's text shows once in both, marked Spoken, with the whole answer", [ca, cb].every((v) => v.users.length === 1 && v.users[0] === "Spoken" + SPOKEN && v.ais.length === 1 && lastAi(v).text === ANSWER && lastAi(v).status === "done"), J({ ca, cb }));
+    va = await voiceIn(A);
+    check("voice: …then the composer is free, with no line left", va.box && !va.boxOff && va.button === "Send" && va.note === "" && !va.micOff, J(va));
+    check("voice: a spoken question from a blank chat made a new chat, the robot's current one, in both tabs", ca.openId && ca.openId === cb.openId && ca.activeId === ca.openId, J({ a: ca.openId, b: cb.openId }));
+    const voiceChat = ca.openId;
+
+    // Silence ends it too, in the open chat
+    setMic("question");
+    setVoice();
+    setOllama({ mode: "normal" });
+    await pressTalk(A);
+    await bothUntil("listening");
+    const bySilence = await until(A, () => S.chat.state === "transcribing" || S.chat.state === "thinking" || S.chat.state === "speaking", 8000);
+    await bothUntil("idle", 20000);
+    await bothIdle(5000);
+    ca = await cv(A); cb = await cv(B);
+    check("voice: going quiet ends the question by itself, and it goes into the open chat", bySilence && ca.openId === voiceChat && spokenOf(ca) === 2 && spokenOf(cb) === 2, J({ ca, cb }));
+    await A.reload({ waitUntil: "load" });
+    await reconnectTab(A);
+    await toChat(A);
+    await sleep(500);
+    ca = await cv(A);
+    check("voice: after a reload the questions are still marked Spoken", ca.openId === voiceChat && spokenOf(ca) === 2, J(ca));
+
+    // Nothing heard, and a cancelled one
+    setMic("quiet");
+    const msgsBefore = (await cv(A)).users.length;
+    await pressTalk(A);
+    await bothUntil("listening");
+    await sleep(900);
+    await pressTalk(A);
+    await bothUntil("idle", 5000);
+    await sleep(300);
+    va = await voiceIn(A); vb = await voiceIn(B);
+    check("voice: nothing heard shows its line in both tabs and adds no message", [va, vb].every((v) => v.note === "The robot didn't hear anything." && v.button === "Send") && (await cv(A)).users.length === msgsBefore, J({ va, vb }));
+    setMic("talk");
+    await pressTalk(A);
+    await bothUntil("listening");
+    check("voice: the line goes when listening starts again", (await voiceIn(A)).note === "" && (await voiceIn(B)).note === "");
+    await sleep(1200);
+    await pressStop(B);
+    const cancelledFast = (await bothUntil("idle", 3000)).every(Boolean);
+    await sleep(300);
+    va = await voiceIn(A);
+    check("voice: Stop while listening cancels it: no question and no line", cancelledFast && va.note === "" && va.button === "Send" && (await cv(A)).users.length === msgsBefore, J(va));
+
+    // The microphone muted: the talk button unmutes it and listens
+    await A.evaluate(() => userSet("mic.on", false));
+    const mutedFirst = await until(B, () => S.mic.on === false, 3000);
+    await pressTalk(A);
+    const listensMuted = (await bothUntil("listening")).every(Boolean);
+    const unmuted = await Promise.all([A, B].map((p) => until(p, () => S.mic.on === true, 3000)));
+    await B.evaluate(() => { go("console"); selectPart("mic"); });
+    const micSwitch = await B.evaluate(() => document.querySelector('[data-k="mic.on"]').checked);
+    await toChat(B);
+    await pressStop(A);
+    await bothUntil("idle", 3000);
+    check("voice: with the mic muted, the talk button listens, and every tab shows the mic on, also afterwards", mutedFirst && listensMuted && unmuted.every(Boolean) && micSwitch && (await A.evaluate(() => S.mic.on)), J({ mutedFirst, listensMuted, unmuted, micSwitch }));
+
+    // speak_typed: off by default; on, a typed answer is spoken and keeps the composer busy past chat.done
+    await ask(A, "Typed, not spoken");
+    await sleep(300);
+    await bothIdle(8000);
+    const spokeOff = await A.evaluate(() => LOG.filter((e) => e.text.startsWith("robot_speech.started")).length);
+    await Promise.all([A, B].map((p) => p.evaluate(() => go("settings"))));
+    const typedOff = await A.evaluate(() => !document.querySelector("#setSpeakTyped").checked && !document.querySelector("#setSpeakTyped").disabled);
+    await setInput(A, "settings.speakTyped", true);
+    const typedB = await until(B, () => document.querySelector("#setSpeakTyped").checked, 3000);
+    check("voice: Speak answers to typed questions is off at first, and set in A it shows in B", typedOff && typedB && spokeOff === 0, J({ typedOff, typedB, spokeOff }));
+    await Promise.all([A, B].map(toChat));
+    setVoice({ tts: { seconds: 1.5 } });
+    await ask(A, "Typed, spoken");
+    const doneFirst = await until(A, () => S.chat.state === "speaking" && !S.chat.turn && S.chat.msgs[S.chat.msgs.length - 1]?.status === "done", 8000);
+    va = await voiceIn(A); vb = await voiceIn(B);
+    check("voice: a typed question spoken aloud: after chat.done the composer is still busy in both tabs", doneFirst && [va, vb].every((v) => v.state === "Speaking…" && v.button === "Stop" && v.boxOff && v.micOff), J({ va, vb }));
+    // A tab that connects now shows the whole answer, with Stop
+    const ctxG = await browser.createBrowserContext();
+    const G = await open(ctxG, "G");
+    await G.evaluate(() => go("chat"));
+    const gSpeaking = await until(G, () => S.chat.known && S.chat.state === "speaking" && !S.chat.turn && document.querySelectorAll("#chatMsgs .msg.ai").length > 0, 2500);
+    const vg = await voiceIn(G);
+    check("voice: a tab that connects while the robot speaks shows the whole answer and Stop", gSpeaking && !vg.live && vg.button === "Stop" && lastAi(await cv(G)).text === ANSWER, J(vg));
+    await G.close();
+    await ctxG.close();
+    await pressStop(B);
+    const silenced = (await bothUntil("idle", 1500)).every(Boolean);
+    await sleep(300);
+    va = await voiceIn(A); vb = await voiceIn(B);
+    ca = await cv(A);
+    check("voice: Stop in B while the robot speaks ends it in both tabs, and the written answer stays", silenced && [va, vb].every((v) => v.button === "Send" && !v.boxOff && v.state === "") && lastAi(ca).text === ANSWER, J({ silenced, va, vb, ai: lastAi(ca) }));
+
+    // Text to speech down: the answer is written, with a note
+    setVoice({ tts: { mode: "down" } });
+    await ask(A, "Typed, speech down");
+    await until(A, () => /Not spoken/.test(document.querySelector("#chatMsgs").textContent), 10000);
+    await bothIdle(10000);
+    ca = await cv(A); cb = await cv(B);
+    check("voice: with text to speech down the answer is whole, and its note says why in both tabs", [ca, cb].every((v) => lastAi(v).text === ANSWER && lastAi(v).status === "done" && lastAi(v).note === "Not spoken: the robot's speech isn't running."), J({ a: lastAi(ca), b: lastAi(cb) }));
+    await A.evaluate(() => send("settings.set", { speak_typed: false }));
+
+    // Speech to text down, then failing on a recording, then back
+    setVoice({ stt: { mode: "down" } });
+    const usersBefore = (await cv(A)).users.length;
+    await pressTalk(A);
+    const told = await until(A, () => document.querySelector("#chatErr").textContent === "Speech recognition isn't running on the robot.", 5000);
+    va = await voiceIn(A);
+    check("voice: with speech to text down the talk button gives the reason, and is free again", told && va.button === "Send" && !va.micOff && (await A.evaluate(() => S.chat.state)) === "idle", J(va));
+    setVoice({ stt: { mode: "fail" } });
+    setMic("question");
+    await pressTalk(A);
+    const failLine = await Promise.all([A, B].map((p) => until(p, () => document.querySelector("#chatNote").textContent === "Speech recognition isn't running on the robot.", 10000)));
+    await bothUntil("idle", 3000);
+    check("voice: speech to text failing on a recording shows the line in both tabs and adds no message", failLine.every(Boolean) && (await cv(A)).users.length === usersBefore, J(failLine));
+    setVoice();
+    await pressTalk(A);
+    await until(A, (n) => document.querySelectorAll("#chatMsgs .msg.user").length > n, 12000, usersBefore);
+    await bothUntil("idle", 15000);
+    await bothIdle(5000);
+    check("voice: …and once it is back, a spoken question works again", (await cv(A)).users.length === usersBefore + 1);
+
+    // ---- Voice, with a simulated robot (step 6) ----
+    // One tab's commands are answered here and its events are handed in, so this needs no speech services and reaches
+    // what is hard to cause for real (a broken microphone or speaker).
+    const ctxF = await browser.createBrowserContext();
+    const F = await open(ctxF, "F");
+    await F.evaluate(() => {
+        go("chat");
+        const real = { verbs: new Set(S.robot.verbs) };
+        S.robot.verbs.delete("chat.listen");
+        renderComposer();
+        real.hiddenWithout = document.querySelector("#micBtn").hidden;
+        S.robot.verbs.add("chat.listen").add("chat.listen.stop");
+        // sim.status is what chat.status says; sim.get what chat.get says; sim.ack overrides one command's answer
+        window.sim = { ...real, status: { available: true, state: "idle", active_id: null }, rows: [], streaming: null, ack: {} };
+        window.__sent = [];
+        send = function (verb, args = {}) {
+            window.__sent.push({ verb, args });
+            const r = sim.ack[verb] || (verb === "chat.status" ? { ok: true, result: sim.status } : verb === "chat.list" ? { ok: true, result: { chats: [] } }
+                : verb === "chat.get" ? { ok: true, result: { id: args.id, messages: JSON.parse(JSON.stringify(sim.rows)), more: false, streaming: sim.streaming, pinned: null } }
+                : { ok: true, result: { stopped: true } });
+            return Promise.resolve(r);
+        };
+        S.chat.activeId = null;
+        showChat(null);
+    });
+    const ev = (topic, d) => F.evaluate((t, d) => applyEvent(t, d), topic, d);
+    const vv = () => F.evaluate(voiceView);
+    const simSent = (verb) => F.evaluate((v) => window.__sent.filter((x) => x.verb === v).map((x) => x.args), verb);
+    let f = await vv();
+    check("voice: the talk button is hidden without chat.listen and shows with it", (await F.evaluate(() => sim.hiddenWithout)) && f.mic && !f.micOff && f.micTip === "Talk to the robot", J(f));
+    await F.evaluate(() => { document.querySelector("#chatInput").value = "half typed"; });
+    await clickSel(F, "#micBtn");
+    const listenArgs = await simSent("chat.listen");
+    await ev("robot.state", { state: "listening", turn_id: "t1" });
+    await ev("chat.listening", { turn_id: "t1", conversation_id: null, by: "console" });
+    f = await vv();
+    check("voice: a click from a blank \"+\" sends chat.listen without a chat", J(listenArgs) === J([{}]), J(listenArgs));
+    check("voice: listening shows in place of the message box, the talk button active, Stop free", f.state === "Listening…" && !f.box && f.micOn && !f.micOff && f.button === "Stop" && !f.buttonOff, J(f));
+    await F.evaluate(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); go("console"); go("chat"); ACTIONS.newChat.run(); });
+    f = await vv();
+    check("voice: Escape, changing page and \"New chat\" don't cancel listening", f.state === "Listening…" && (await simSent("chat.stop")).length === 0 && (await simSent("chat.listen.stop")).length === 0, J(f));
+    await clickSel(F, "#micBtn");
+    await ev("robot.state", { state: "transcribing", turn_id: "t1" });
+    f = await vv();
+    check("voice: a second click sends chat.listen.stop with the turn", J(await simSent("chat.listen.stop")) === J([{ turn_id: "t1" }]), J(await simSent("chat.listen.stop")));
+    check("voice: working out what was said shows, and the talk button is off", f.state === "Working out what you said…" && f.micOff && !f.micOn && f.button === "Stop", J(f));
+    await ev("chat.listen.done", { turn_id: "t1", outcome: "heard" });
+    await ev("chat.turn", { turn_id: "t1", conversation_id: "sim1", text: "What is rain?", source: "voice", new_chat: true, title: "What is rain?", files: [] });
+    await ev("robot.state", { state: "thinking", turn_id: "t1" });
+    await ev("chat.delta", { turn_id: "t1", index: 0, text: "Water. " });
+    f = await vv();
+    check("voice: the question shows once, marked Spoken, and the answer streams", f.msgs === 2 && f.user === "SpokenWhat is rain?" && f.live && f.ai === "Water." && f.state === "", J(f));
+    await ev("robot_speech.started", { turn_id: "t1" });
+    await ev("robot.state", { state: "speaking", turn_id: "t1" });
+    await ev("chat.done", { turn_id: "t1", conversation_id: "sim1", outcome: "done", text: "Water. It falls.", truncated: false });
+    f = await vv();
+    check("voice: after chat.done the composer stays busy with Speaking and Stop", f.state === "Speaking…" && f.button === "Stop" && !f.live && f.ai === "Water. It falls.", J(f));
+    await clickSel(F, "#chatSend");
+    f = await vv();
+    check("voice: Stop while speaking names the turn, and reads Stopping until idle", J(await simSent("chat.stop")) === J([{ turn_id: "t1" }]) && f.button === "Stopping" && f.buttonOff, J(f));
+    await ev("robot_speech.done", { turn_id: "t1", outcome: "stopped" });
+    await ev("robot.state", { state: "idle" });
+    f = await vv();
+    check("voice: idle frees the composer, with the text typed before still there and no note", f.box && !f.boxOff && f.typed === "half typed" && f.button === "Send" && f.note === "" && f.ai === "Water. It falls.", J(f));
+    await F.evaluate(() => { window.__sent = []; });
+    await clickSel(F, "#micBtn");
+    check("voice: a click in an open chat sends that chat", J(await simSent("chat.listen")) === J([{ conversation_id: "sim1" }]), J(await simSent("chat.listen")));
+
+    // Listening that gives no question
+    const before1 = (await vv()).msgs;
+    await ev("chat.listen.done", { turn_id: "t2", outcome: "nothing" });
+    f = await vv();
+    check("voice: nothing heard shows its line and adds no message", f.note === "The robot didn't hear anything." && !f.noteErr && f.msgs === before1, J(f));
+    await ev("chat.listening", { turn_id: "t3", conversation_id: null, by: "button" });
+    const gone1 = (await vv()).note;
+    await ev("chat.listen.done", { turn_id: "t3", outcome: "cancelled" });
+    const cancelled = (await vv()).note;
+    await ev("chat.listen.done", { turn_id: "t4", outcome: "failed", reason: "capture_failed" });
+    const noMic = await vv();
+    await ev("chat.listen.done", { turn_id: "t5", outcome: "failed", reason: "stt_unavailable" });
+    const noStt = await vv();
+    check("voice: the line goes at the next listening; a cancelled one says nothing", gone1 === "" && cancelled === "", J({ gone1, cancelled }));
+    check("voice: a failed listening says why", noMic.note === "The robot's microphone isn't working." && noMic.noteErr && noStt.note === "Speech recognition isn't running on the robot.", J({ noMic, noStt }));
+    await F.evaluate(() => ACTIONS.newChat.run());
+    check("voice: opening another chat removes the line", (await vv()).note === "");
+
+    // Listening refused
+    const refused = async (ack, status) => {
+        await F.evaluate((ack, status) => { sim.ack["chat.listen"] = ack; Object.assign(sim.status, status); document.querySelector("#micBtn").click(); }, ack, status || {});
+        await sleep(100);
+        const r = await vv();
+        await F.evaluate(() => { delete sim.ack["chat.listen"]; });
+        return r;
+    };
+    const rStt = await refused({ ok: false, code: "PERIPHERAL_UNAVAILABLE", message: "x" }, { voice: { stt: { ready: false, error: "stt_unavailable" }, tts: { ready: true } } });
+    const rDisk = await refused({ ok: false, code: "PERIPHERAL_UNAVAILABLE", message: "storage is full" }, { voice: { stt: { ready: true }, tts: { ready: true } } });
+    const rBusy = await refused({ ok: false, code: "PERIPHERAL_BUSY", message: "The robot is answering" });
+    check("voice: a refused chat.listen shows its reason: speech recognition down, another reason, busy",
+        rStt.err === "Speech recognition isn't running on the robot." && rDisk.err === "Not listening: storage is full" && rBusy.err === "Not listening: the robot is answering." && !rBusy.micOff, J({ rStt, rDisk, rBusy }));
+
+    // Attached files can't go with a spoken question
+    await F.evaluate(() => { picked = [{ key: 99, name: "a.txt", size: 3, state: "done", id: "f1" }]; renderComposer(); });
+    const withFile = await vv();
+    await ev("robot.state", { state: "listening", turn_id: "t6" });
+    const endable = await vv();
+    await ev("robot.state", { state: "idle" });
+    await F.evaluate(() => { picked = []; renderComposer(); });
+    check("voice: with a file attached the talk button is off and says why, but can still end another console's listening",
+        withFile.micOff && /typed question/.test(withFile.micTip) && !endable.micOff && !(await vv()).micOff, J({ withFile, endable }));
+
+    // An answer that couldn't be spoken
+    await ev("chat.turn", { turn_id: "t7", conversation_id: "sim7", text: "Hi", source: "console", files: [] });
+    await ev("robot.state", { state: "thinking", turn_id: "t7" });
+    await ev("robot_speech.done", { turn_id: "t7", outcome: "failed", reason: "tts_unavailable" });
+    await ev("chat.done", { turn_id: "t7", conversation_id: "sim7", outcome: "done", text: "Hello.", truncated: false });
+    await ev("robot.state", { state: "idle" });
+    const silent = await vv();
+    check("voice: an answer that wasn't spoken says why under its text", silent.ai === "Hello.Not spoken: the robot's speech isn't running.", J(silent));
+    await ev("robot_speech.started", { turn_id: "t7" });
+    await ev("robot_speech.done", { turn_id: "t7", outcome: "failed", reason: "playback_failed" });
+    check("voice: …and one cut off part-way says so", (await vv()).ai === "Hello.The robot couldn't finish speaking this answer: the robot's speaker isn't working.");
+
+    // A console that connects while the robot speaks an answer that is already whole
+    await F.evaluate(() => {
+        Object.assign(S.chat, chatState(), { activeId: undefined, openId: "sim8" });
+        sim.status = { available: true, state: "speaking", turn_id: "t8", conversation_id: "sim8", active_id: "sim8" };
+        sim.rows = [{ id: 1, turn_id: "t8", role: "user", text: "Why?", source: "voice", status: "done", files: [] }, { id: 2, turn_id: "t8", role: "assistant", text: "Because.", source: "voice", status: "done", files: [] }];
+        return resyncChat();
+    });
+    f = await vv();
+    const noLabel = await F.evaluate(() => !/Read aloud/.test(document.querySelector("#chatMsgs").textContent));
+    check("voice: a console that connects during Speaking shows the whole answer, not one being written, and Stop", f.state === "Speaking…" && f.button === "Stop" && !f.live && f.ai === "Because." && noLabel, J({ f, noLabel }));
+    await F.evaluate(() => { sim.status = { available: true, state: "listening", turn_id: "t9", conversation_id: "sim8", active_id: "sim8" }; return resyncChat(); });
+    f = await vv();
+    check("voice: …and during Listening no answer bubble appears", f.state === "Listening…" && !f.live && f.msgs === 2, J(f));
+    await ev("robot.state", { state: "idle" });
+
+    // The sound test refused as busy, in words
+    await F.evaluate(() => { go("console"); selectPart("sound"); sim.ack["audio.selftest"] = { ok: false, code: "PERIPHERAL_BUSY", message: "The robot is answering" }; applyEvent("robot.state", { state: "speaking", turn_id: "t10" }); document.querySelector('[data-act="runTest"]').click(); });
+    await sleep(100);
+    const testText = await F.evaluate(() => document.querySelector('[data-slot="testResult"]').textContent);
+    check("voice: the sound test refused as busy says so in words", /listening or answering/.test(testText) && !/PERIPHERAL/.test(testText), testText);
+    await ev("robot.state", { state: "idle" });
+
+    // The speak_typed switch
+    await F.evaluate(() => { go("settings"); window.__sent = []; S.settings.hasSpeakTyped = false; render(); });
+    const oldHost = await F.evaluate(() => document.querySelector("#setSpeakTyped").disabled);
+    await F.evaluate(() => applySettings({ speak_typed: false }));
+    const isOff = await F.evaluate(() => !document.querySelector("#setSpeakTyped").disabled && !document.querySelector("#setSpeakTyped").checked);
+    await setInput(F, "settings.speakTyped", true);
+    await sleep(200);
+    const typedSent = await simSent("settings.set");
+    await F.evaluate(() => { sim.ack["settings.set"] = { ok: false, code: "INTERNAL", message: "no" }; applySettings({ speak_typed: false }); });
+    await setInput(F, "settings.speakTyped", true);
+    await sleep(300);
+    check("voice: the speak-typed switch is off at first, sends speak_typed, goes back if refused, and is disabled on an older host",
+        oldHost && isOff && J(typedSent) === J([{ speak_typed: true }]) && !(await F.evaluate(() => document.querySelector("#setSpeakTyped").checked)), J({ oldHost, isOff, typedSent }));
+    await F.close();
+    await ctxF.close();
 
     // The host restarts: the console reconnects by itself within 30 s, or goes to the Connect page
     await Promise.all([A, B].map(toChat));

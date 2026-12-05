@@ -157,6 +157,9 @@ document.addEventListener("toggle", (e) => {
 }, true);
 
 // ---- The console's buttons ----
+// The robot refuses the sound test while it listens, works out what was said or speaks (V9)
+const selftestBusy = () => (answering() ? "The test can't run while the robot is listening or answering. Try again when it's done."
+    : "The test can't run: the speaker or microphone is in use.");
 Object.assign(ACTIONS, {
     sel: { run: (arg) => selectPart(arg) },
     flip: { run: (arg) => { const [id, dir] = arg.split(":"); userSet("flip." + id, Number(dir) * SPEEDS[S.ui.speed]); } },
@@ -179,7 +182,7 @@ Object.assign(ACTIONS, {
                 if (ack?.ok && ack.result && typeof ack.result.rms_dbfs === "number") {
                     S.sound.result = { peak: ack.result.peak_dbfs, rms: ack.result.rms_dbfs, clipped: ack.result.clipped_samples || 0 };
                 } else {
-                    S.sound.error = ack ? `The test failed: ${ack.code || "no levels in the reply"}${ack.message ? `, ${ack.message}` : ""}` : "The test didn't finish: the connection closed.";
+                    S.sound.error = ack?.code === "PERIPHERAL_BUSY" ? selftestBusy() : ack ? `The test failed: ${ack.code || "no levels in the reply"}${ack.message ? `, ${ack.message}` : ""}` : "The test didn't finish: the connection closed.";
                 }
                 render();
             });

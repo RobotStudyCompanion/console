@@ -20,7 +20,8 @@ function robotState(host = "", port = 8765) {
         cal: { side: "left", holding: false, us: 1500, stored: { left: null, right: null } },
         chat: chatState(),
         // The robot's settings (settings.get). draft is the system prompt as typed here, saved only with Save.
-        settings: { known: false, prompt: "", defaultPrompt: "", draft: "", onboarding: true },
+        // hasSpeakTyped: the robot has the "speak typed answers" setting (a host with voice, step 6).
+        settings: { known: false, prompt: "", defaultPrompt: "", draft: "", onboarding: true, speakTyped: false, hasSpeakTyped: false },
         // Research mode (js/research.js). draft is the participant code as typed here, sent only with Set.
         research: { known: false, measure: false, waiting: false, participant: "", draft: "", logOk: true, logError: "", logFile: null, freeMb: null },
     };
@@ -32,6 +33,10 @@ function chatState() {
         known: false, available: true, reason: "", list: [], activeId: null,
         openId: null, msgs: [], more: false, loading: false,
         state: "idle", turn: null, done: new Map(), error: "", sending: false, stopping: false, paging: false,
+        // Voice (step 6): the turn the robot is busy with (robot.state's turn_id); asking or ending while a click on the
+        // talk button waits for its ack; note, what a listening that heard nothing or failed says; unspoken, why an
+        // answer wasn't spoken, by turn; speechOf, the turn whose first sound came last.
+        turnId: null, asking: false, ending: false, note: null, unspoken: new Map(), speechOf: null,
         // What the robot reads in the chat on screen (chat.get's pinned, FA2d): {file_ids, read_chars, total_chars}
         pinned: null,
     };

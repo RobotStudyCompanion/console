@@ -139,6 +139,7 @@ function applySettings(d) {
     if (typeof d.default_system_prompt === "string") st.defaultPrompt = d.default_system_prompt;
     if (typeof d.system_prompt === "string") st.prompt = d.system_prompt;
     if (typeof d.onboarding === "boolean") st.onboarding = d.onboarding;
+    if (typeof d.speak_typed === "boolean") { st.speakTyped = d.speak_typed; st.hasSpeakTyped = true; }
     if (!edited) st.draft = st.prompt || st.defaultPrompt;
     st.known = true;
     render();
@@ -218,5 +219,9 @@ const ON_EVENT = {
     "chat.active": (d) => setActive(d.conversation_id ?? null),
     "chat.file.deleted": (d) => fileDeleted(d),
     "robot.state": (d) => robotStateEvent(d),
+    "chat.listening": () => chatListening(),
+    "chat.listen.done": (d) => chatListenDone(d),
+    "robot_speech.started": (d) => { S.chat.speechOf = d.turn_id; },
+    "robot_speech.done": (d) => robotSpeechDone(d),
 };
 const applyEvent = (topic, d) => ON_EVENT[topic]?.(d);

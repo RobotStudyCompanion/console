@@ -38,6 +38,12 @@ const REASONS = {
     timeout: "The answer took too long and was stopped.",
     error: "Something went wrong on the robot. Its own log has the details.",
 };
+// Voice (step 6). Why listening ended without a question (chat.listen.done), and why an answer wasn't spoken
+// (robot_speech.done failed)
+const STT_DOWN = "Speech recognition isn't running on the robot.";
+const LISTEN_REASONS = { stt_unavailable: STT_DOWN, capture_failed: "The robot's microphone isn't working.",
+    storage_full: "The robot's storage is full, so it couldn't save the question.", error: "Something went wrong on the robot, so the question was lost. Its own log has the details." };
+const SPEECH_REASONS = { tts_unavailable: "the robot's speech isn't running.", playback_failed: "the robot's speaker isn't working." };
 const reasonText = (outcome, reason) => REASONS[reason] || (outcome === "stopped" ? "Stopped." : "The robot couldn't answer.");
 
 // ---- The answer being written ----
@@ -66,7 +72,9 @@ function checkGap() {
 function chatTurn(d) {
     const c = S.chat, follow = following();
     c.turn = newTurn(d.turn_id, d.conversation_id);
-    c.stopping = false;
+    // A stop sent while a spoken question was still being worked out stays a stop
+    if (d.turn_id !== c.turnId) c.stopping = false;
+    c.note = null;
     let item = c.list.find((x) => x.id === d.conversation_id);
     if (item) c.list = [item, ...c.list.filter((x) => x !== item)];
     else c.list.unshift(item = { id: d.conversation_id, title: d.title || chatTitle(d.text || ""), messages: 0 });
@@ -97,9 +105,15 @@ function chatDone(d) {
     c.done.set(d.turn_id, d);
     if (c.done.size > 20) c.done.delete(c.done.keys().next().value);
     if (c.turn?.turn_id === d.turn_id) c.turn = null;
-    c.stopping = false;
+    // The writing ended; the robot may still be speaking, so the composer waits for robot.state idle (§2.1)
     if (c.openId === d.conversation_id) applyDone(c.msgs, d);
     chatChanged();
+}
+// The same from a row of chat.get, for an answer whose chat.done came before this console connected
+function chatEnded(row, conversationId) {
+    const c = S.chat;
+    c.done.set(row.turn_id, { turn_id: row.turn_id, conversation_id: conversationId, outcome: row.status, reason: row.reason || "", text: row.text || "", truncated: !!row.truncated });
+    c.turn = null;
 }
 // The final answer replaces what was drawn: the row is updated, or added if this console never had it
 function applyDone(msgs, d) {
@@ -129,7 +143,35 @@ function setActive(id) {
 function robotStateEvent(d) {
     const c = S.chat;
     c.state = d.state || "idle";
-    if (!answering()) c.stopping = false;
+    c.turnId = answering() ? d.turn_id || null : null;
+    if (!answering()) {
+        c.stopping = false;
+        // Idle comes after chat.done. A turn still open here ended without this console seeing it: read it again.
+        if (c.turn) { c.turn = null; loadOpen({ quiet: true }); }
+    }
+    chatChanged();
+}
+// ---- Voice events (step 6, ../plans/step-6-voice.md §2.3) ----
+function chatListening() {
+    S.chat.note = null;
+    chatChanged();
+}
+// Only nothing and failed say something: heard is followed by chat.turn, cancelled was someone's Stop. The line is
+// above the message box in every console until the next question or listening, or until another chat is opened there
+// (Kevin, 2 Dec).
+function chatListenDone(d) {
+    const c = S.chat;
+    if (d.outcome === "nothing") c.note = { text: "The robot didn't hear anything." };
+    else if (d.outcome === "failed") c.note = { text: LISTEN_REASONS[d.reason] || "The robot couldn't listen.", failed: true };
+    chatChanged();
+}
+// An answer that couldn't be spoken says so under its text; not saved, so it goes with a reload (Kevin, 2 Dec)
+function robotSpeechDone(d) {
+    const c = S.chat;
+    if (d.outcome !== "failed") return;
+    const why = SPEECH_REASONS[d.reason] || "something went wrong with the robot's speech.";
+    c.unspoken.set(d.turn_id, (c.speechOf === d.turn_id ? "The robot couldn't finish speaking this answer: " : "Not spoken: ") + why);
+    if (c.unspoken.size > 20) c.unspoken.delete(c.unspoken.keys().next().value);
     chatChanged();
 }
 function onEventGap() {
@@ -146,7 +188,7 @@ function askResync(why) {
 // Moves this console to chat id (null: a blank new chat) without reading it
 function moveTo(id) {
     const c = S.chat;
-    Object.assign(c, { openId: id, msgs: [], more: false, error: "", loading: false, paging: false, pinned: null });
+    Object.assign(c, { openId: id, msgs: [], more: false, error: "", loading: false, paging: false, pinned: null, note: null });
 }
 function showChat(id) {
     moveTo(id);
@@ -158,9 +200,13 @@ function applyStatus(r) {
     c.available = r.available !== false;
     c.reason = r.reason || "";
     c.state = r.state || "idle";
-    if (r.turn_id && !c.done.has(r.turn_id)) {
+    c.turnId = answering() ? r.turn_id || null : null;
+    // Only thinking and speaking can have an answer being written. While speaking it may be finished already: then
+    // loadOpen() finds its row ended.
+    const writing = c.state === "thinking" || c.state === "speaking";
+    if (writing && r.turn_id && !c.done.has(r.turn_id)) {
         if (c.turn?.turn_id !== r.turn_id) c.turn = newTurn(r.turn_id, r.conversation_id);
-    } else if (!answering()) c.turn = null;
+    } else if (!writing) c.turn = null;
     if (!answering()) c.stopping = false;
     if ("active_id" in r) applyActive(r.active_id ?? null);
 }
@@ -231,6 +277,9 @@ async function loadOpen(opts = {}) {
     c.pinned = r.pinned && typeof r.pinned === "object" ? r.pinned : null;
     for (const d of c.done.values()) if (d.conversation_id === id) applyDone(c.msgs, d);
     const st = r.streaming;
+    // A turn this console took for running whose answer is already whole (it is being spoken)
+    const ended = c.turn && st?.turn_id !== c.turn.turn_id && rows.find((m) => !isUser(m) && m.turn_id === c.turn.turn_id && m.status !== "streaming");
+    if (ended) chatEnded(ended, id);
     if (st && st.turn_id && !c.done.has(st.turn_id)) {
         if (c.turn?.turn_id !== st.turn_id) c.turn = newTurn(st.turn_id, id);
         const row = rows.find((m) => !isUser(m) && m.turn_id === st.turn_id);
@@ -279,13 +328,14 @@ function replyHTML(m, live) {
         const text = turnText(t);
         // The cursor goes at the end of the last paragraph, not on a line of its own
         const body = text ? md(text).replace(/(<\/(?:p|li)>(?:<\/[ou]l>)?)$/, (end) => '<span class="cursor"></span>' + end) : DOTS;
-        return `<div class="msg ai" data-turn="${esc(t.turn_id)}" data-live="1">${body}</div>`;
+        return `<div class="msg ai" data-turn="${esc(t.turn_id)}" data-live="1">${body}${unspokenHTML(t.turn_id)}</div>`;
     }
     const ended = m.status === "failed" || m.status === "stopped";
     const note = ended ? `<p class="${m.status === "failed" ? "form-err" : "msg-note"}">${esc(reasonText(m.status, m.reason))}</p>`
         : m.truncated ? '<p class="msg-note" title="The answer reached its length limit, so its unfinished last sentence was left out">Shortened</p>' : "";
-    return `<div class="msg ai" data-turn="${esc(m.turn_id || "")}" data-status="${esc(m.status || "")}">${m.source === "voice" ? via("i-speaker", "Read aloud by the robot") : ""}${md(m.text || "")}${note}</div>`;
+    return `<div class="msg ai" data-turn="${esc(m.turn_id || "")}" data-status="${esc(m.status || "")}">${md(m.text || "")}${note}${unspokenHTML(m.turn_id)}</div>`;
 }
+const unspokenHTML = (turnId) => (S.chat.unspoken.has(turnId) ? `<p class="msg-note">${esc(S.chat.unspoken.get(turnId))}</p>` : "");
 function msgHTML(m) {
     if (isUser(m)) return `<div class="msg user" data-turn="${esc(m.turn_id || "")}">${m.source === "voice" ? via("i-mic", "Spoken") : ""}${filesHTML(m)}<p>${esc(m.text || "").replace(/\n/g, "<br>")}</p></div>`;
     const t = S.chat.turn;
@@ -407,43 +457,54 @@ $("#chatScroll").addEventListener("scroll", () => { if ($("#chatScroll").scrollT
 
 // ---- The composer ----
 // Send and Stop follow the robot, not this console's own request: while the robot answers, every console shows Stop
-// and can stop it, and nobody can send (C1, C4, S3-49). The mic and attach buttons stay hidden until the robot has
-// their verbs: chat.listen comes with voice in step 6; files (js/files.js) with chat.file.delete (step 4). Send
-// waits while a picked file is still uploading.
-let chatVoice = null;
+// and can stop it, and nobody can send (C1, C4, S3-49). The talk and attach buttons stay hidden until the robot has
+// their verbs: chat.listen (step 6); files (js/files.js) with chat.file.delete (step 4). Send waits while a picked
+// file is still uploading.
+// While the robot listens, works out what was said or speaks, that shows in place of the message box in every
+// console, whichever chat is open (Kevin, 2 Dec); what was typed there stays.
+const VOICE_STATES = { listening: "Listening…", transcribing: "Working out what you said…", speaking: "Speaking…" };
 function renderComposer() {
-    const c = S.chat, b = $("#chatSend"), ta = $("#chatInput"), listening = !!chatVoice;
+    const c = S.chat, b = $("#chatSend"), ta = $("#chatInput"), listening = c.state === "listening", voice = VOICE_STATES[c.state] || "";
     const can = C.connected && hasChat() && c.available, busy = answering();
     b.innerHTML = busy ? `<svg class="ic"><use href="#i-stop"/></svg><span>${c.stopping ? "Stopping" : "Stop"}</span>` : '<svg class="ic"><use href="#i-send"/></svg><span>Send</span>';
     b.classList.toggle("primary", !busy);
-    b.disabled = !can || listening || (busy ? !supports("chat.stop") || c.stopping : c.sending || uploading());
-    b.title = busy ? "Stop the robot's answer" : !busy && uploading() ? "Waiting for the files to upload" : "";
+    b.disabled = !can || (busy ? !supports("chat.stop") || c.stopping : c.sending || uploading());
+    b.title = listening || c.state === "transcribing" ? "Cancel the question" : busy ? "Stop the robot's answer" : !busy && uploading() ? "Waiting for the files to upload" : "";
     ta.disabled = !can || busy;
     ta.placeholder = C.connected && S.robot.verbs.size && !hasChat() ? "This robot's software has no chat yet"
         : c.known && !c.available ? "Chat isn't available on this robot" : busy ? "The robot is answering"
         : picked.length ? "Ask something about the file" : "Ask your study companion…";
-    ta.hidden = listening;
+    ta.hidden = !!voice;
     $("#chatErr").textContent = c.error;
     $("#chatErr").hidden = !c.error;
-    $("#listening").hidden = !listening;
+    const note = $("#chatNote");
+    note.textContent = c.note?.text || "";
+    note.hidden = !c.note;
+    note.classList.toggle("form-err", !!c.note?.failed);
+    const vs = $("#voiceState");
+    vs.hidden = !voice;
+    vs.dataset.state = voice ? c.state : "";
+    $("#voiceText").textContent = voice;
     const mic = $("#micBtn");
     mic.hidden = !S.robot.verbs.has("chat.listen");
     mic.classList.toggle("rec", listening);
-    mic.disabled = !can || busy;
+    // Any console's click ends listening; starting needs an idle robot and no attached files, which chat.listen can't
+    // carry (Kevin, 2 Dec)
+    mic.disabled = !can || (listening ? c.ending || c.stopping : busy || c.asking || c.sending || picked.length > 0);
     mic.setAttribute("aria-pressed", String(listening));
-    const label = listening ? "Stop listening and send" : "Talk to the robot";
+    const label = listening ? "Stop listening and send" : !busy && picked.length ? "Files go with a typed question. Send or remove them to talk." : "Talk to the robot";
     mic.setAttribute("aria-label", label);
     mic.title = label;
     const clip = $('[data-act="attach"]');
     clip.hidden = !hasFiles();
-    clip.disabled = !can || busy || listening || picked.length >= FILES_PER_QUESTION;
+    clip.disabled = !can || busy || picked.length >= FILES_PER_QUESTION;
     renderFiles();
 }
 // The question shows when the robot's chat.turn arrives, in every console including this one (S3-48). If the
 // robot refuses it, the text stays in the box.
 async function sendChat() {
     const c = S.chat, ta = $("#chatInput"), text = ta.value.trim();
-    if (!text || answering() || c.sending || uploading()) return;
+    if (!text || answering() || c.sending || c.asking || uploading()) return;
     c.sending = true;
     c.error = "";
     renderComposer();
@@ -471,7 +532,8 @@ function stopAnswer() {
     const c = S.chat;
     c.stopping = true;
     renderComposer();
-    send("chat.stop", c.turn ? { turn_id: c.turn.turn_id } : {}, { urgent: true }).then((a) => {
+    const turnId = c.turnId || c.turn?.turn_id;
+    send("chat.stop", turnId ? { turn_id: turnId } : {}, { urgent: true }).then((a) => {
         if (S.chat !== c) return;
         // Not stopped (it had already ended, or the connection closed): Stop is free again; robot.state settles it
         if (!a?.ok || a.result?.stopped === false) { c.stopping = false; renderComposer(); }
@@ -488,32 +550,46 @@ $("#chatInput").addEventListener("keydown", (e) => {
 $("#chatInput").addEventListener("input", (e) => { const t = e.target; t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 140) + "px"; });
 
 // ---- Voice (step 6) ----
-// listenOnRobot() is the swap point for voice: the robot listens with its own microphone. Until rsc-host has
-// chat.listen it fails, and the mic button is hidden anyway.
-function listenOnRobot() {
-    return Promise.reject(new Error("The robot can't listen yet: speech-to-text isn't built into rsc-host."));
-}
-async function startVoice() {
-    if (answering() || chatVoice) return;
-    const ctrl = new AbortController();
-    chatVoice = { ctrl, finish: null };
+// The robot listens with its own microphone: this console only asks it to (chat.listen) and, on a second click from
+// any console, to end the question (chat.listen.stop). Everything after that comes as events, as for the robot's own
+// button. The question goes into the open chat, or a new one from a blank "+" (V7). Only Stop cancels (Kevin, 2 Dec);
+// opening chats, changing page and Escape don't disturb the robot.
+const listenOnRobot = (conversationId) => send("chat.listen", conversationId ? { conversation_id: conversationId } : {});
+async function startListening() {
+    const c = S.chat;
+    if (answering() || c.asking || c.sending || picked.length) return;
+    c.asking = true;
+    c.error = "";
     renderComposer();
-    try {
-        const heard = await listenOnRobot({ signal: ctrl.signal, onFinish: (f) => { if (chatVoice) chatVoice.finish = f; } });
-        chatVoice = null;
-        if (heard) { $("#chatInput").value = heard; sendChat(); }
-    } catch (exc) {
-        chatVoice = null;
-        if (exc.name !== "AbortError") log("err", `chat: ${exc.message}`);
+    const a = await listenOnRobot(c.openId);
+    if (S.chat !== c) return;
+    const why = a?.ok ? "" : await listenError(a);
+    if (S.chat !== c) return;
+    c.asking = false;
+    c.error = why;
+    chatChanged();
+}
+// Why the robot refused to listen. Speech recognition being down has its own message (DT5); the robot's other
+// reasons share its error code, so chat.status says which it is.
+async function listenError(a) {
+    if (!a) return "Not listening: the connection to the robot closed.";
+    if (a.code === "PERIPHERAL_BUSY") return "Not listening: the robot is answering.";
+    if (a.code === "PERIPHERAL_UNAVAILABLE") {
+        const st = await send("chat.status", {}, { quiet: true });
+        if (st?.result?.voice?.stt?.ready === false) return STT_DOWN;
     }
+    return `Not listening: ${a.message || a.code}`;
+}
+async function endListening() {
+    const c = S.chat;
+    if (c.ending) return;
+    c.ending = true;
     renderComposer();
+    await send("chat.listen.stop", c.turnId ? { turn_id: c.turnId } : {}, { urgent: true });
+    c.ending = false;
+    if (S.chat === c) chatChanged();
 }
-function endVoice(cancel) {
-    if (!chatVoice) return;
-    if (cancel) chatVoice.ctrl.abort();
-    else chatVoice.finish?.();
-}
-onDisconnect.push(() => { endVoice(true); renderComposer(); });
+onDisconnect.push(() => renderComposer());
 
 // ---- Asking before deleting ----
 let confirmRun = null;
@@ -557,9 +633,9 @@ async function resetPrompt(el) {
 
 Object.assign(ACTIONS, {
     chatSide: { run: (arg) => setChatSide(arg === "close" ? false : !chatSideOpen()) },
-    openChat: { run: (id) => { endVoice(true); closeChatDrawer(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
+    openChat: { run: (id) => { closeChatDrawer(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
     // "+" stays in this console until the first question makes the chat on the robot (C8, S3-06)
-    newChat: { verb: "chat.send", run: () => { endVoice(true); closeChatDrawer(); showChat(null); $("#chatInput").focus(); } },
+    newChat: { verb: "chat.send", run: () => { closeChatDrawer(); showChat(null); $("#chatInput").focus(); } },
     deleteChat: {
         verb: "chat.delete",
         run: (id) => {
@@ -583,5 +659,5 @@ Object.assign(ACTIONS, {
     closeConfirm: { run: () => { $("#confirmBg").hidden = true; confirmRun = null; } },
     savePrompt: { verb: "settings.set", off: () => !S.settings.known || S.settings.draft === shownPrompt(), run: (arg, el) => savePrompt(el) },
     resetPrompt: { verb: "settings.set", off: () => !S.settings.known || (promptIsDefault() && S.settings.draft === S.settings.defaultPrompt), run: (arg, el) => resetPrompt(el) },
-    voice: { run: () => (chatVoice ? endVoice(false) : startVoice()) },
+    voice: { run: () => (S.chat.state === "listening" ? endListening() : startListening()) },
 });
