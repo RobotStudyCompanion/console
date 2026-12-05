@@ -1,7 +1,7 @@
 // End-to-end checks: the console in a headless browser against rsc-host's fake backend, with a fake screen.
 // Run it through run.sh, which starts both and sets the environment:
 //   CONSOLE_URL  the console page        ROBOT_PORT  the fake robot's port
-//   CTL          the harness's control folder (harness.py)
+//   CTL          the harness's control folder (harness.py, and ollama.json for the fake Ollama)
 //   SHOTS        optional folder for screenshots       CHROME  optional browser to use instead of Puppeteer's own
 "use strict";
 const puppeteer = require("puppeteer");
@@ -16,6 +16,18 @@ const J = JSON.stringify;
 const written = () => fs.readFileSync(path.join(CTL, "written"), "utf8").split("\n").filter(Boolean);
 const inject = (...lines) => fs.appendFileSync(path.join(CTL, "inject"), lines.join("\n") + "\n");
 const setPower = (mode) => fs.writeFileSync(path.join(CTL, "power"), mode);
+// The fake Ollama (../host/tests/fake_ollama.py) reads this on every request
+const setOllama = (settings) => fs.writeFileSync(path.join(CTL, "ollama.json"), JSON.stringify(settings));
+// Kills the fake robot's host; run.sh starts it again at once, or after `downMs` (ctl/hold)
+async function restartHost(downMs) {
+    const hold = path.join(CTL, "hold");
+    fs.writeFileSync(hold, "");
+    try { process.kill(Number(fs.readFileSync(path.join(CTL, "host.pid"), "utf8")), "SIGKILL"); } catch {}
+    await sleep(downMs);
+    fs.rmSync(hold, { force: true });
+}
+// The fake Ollama's answer (DEFAULT_ANSWER in fake_ollama.py)
+const ANSWER = "Photosynthesis is how plants turn light into food. They take in carbon dioxide and water. Light gives them the energy to make sugar and oxygen.";
 let wpos = 0;
 // Lines the host wrote to the screen since the last call
 const newLines = () => { const w = written(), n = w.slice(wpos); wpos = w.length; return n; };
@@ -60,6 +72,25 @@ const eyesAre = (m) => {
     ref.innerHTML = eyesSVG(m, "rb", "rb-face", false);
     return inner === ref.innerHTML;
 };
+// What a tab's Chat page shows
+const chatView = () => {
+    const ai = (e) => [...e.querySelectorAll("p:not(.msg-note):not(.form-err)")].map((p) => p.textContent).join("\n").trim();
+    const send = document.querySelector("#chatSend"), input = document.querySelector("#chatInput");
+    return {
+        openId: S.chat.openId, activeId: S.chat.activeId, state: S.chat.state, list: S.chat.list.map((x) => x.id),
+        title: document.querySelector("#chatTitle").textContent,
+        users: [...document.querySelectorAll("#chatMsgs .msg.user")].map((e) => e.textContent.trim()),
+        ais: [...document.querySelectorAll("#chatMsgs .msg.ai")].map((e) => ({ text: ai(e), live: !!e.dataset.live, status: e.dataset.status || "",
+            note: e.querySelector(".msg-note, .form-err")?.textContent || "" })),
+        marks: [...document.querySelectorAll("#chatSideList .robot-mark")].length,
+        button: send.textContent.trim(), buttonOff: send.disabled, inputOff: input.disabled, placeholder: input.placeholder,
+        err: document.querySelector("#chatErr").hidden ? "" : document.querySelector("#chatErr").textContent,
+        empty: document.querySelector("#chatMsgs .chat-empty")?.textContent.trim() || "",
+    };
+};
+const lastAi = (v) => v.ais[v.ais.length - 1] || {};
+// What the console says for a failed answer, by reason (REASONS in js/chat.js)
+const REASONS_TEXT = { model_missing: "The robot's language model isn't installed." };
 // The robot's own mute state, asked fresh
 const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
 
@@ -85,9 +116,35 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
         el.dispatchEvent(new Event("input", { bubbles: true }));
     }, k, v);
     const sentBy = (p) => p.evaluate(() => window.__sent);
+    const clickSel = (p, sel) => p.evaluate((s) => document.querySelector(s).click(), sel);
+    const micLabel = (p) => p.evaluate(() => document.querySelector('[data-act="quickMic"]').textContent.trim());
+    // The ring as a tab shows it: its mode, and the colour it would send
+    const ringOf = (p) => p.evaluate(() => ({ mode: S.ring.mode, rgb: Object.values(ringParams()) }));
+    // Disconnects a tab and connects it again, as a person would (its per-robot state starts fresh)
+    async function reconnectBy(p) {
+        await p.evaluate(() => disconnect());
+        await reconnectTab(p);
+        await p.evaluate(() => { go("console"); selectPart("face"); });
+    }
     const clearSent = (p) => p.evaluate(() => { window.__sent = []; });
     const shot = (p, name) => (SHOTS ? p.screenshot({ path: path.join(SHOTS, name + ".png") }) : null);
     const errLog = (p) => p.evaluate(() => LOG.filter((e) => e.kind === "err").map((e) => e.text));
+    const cv = (p) => p.evaluate(chatView);
+    const ask = (p, text) => p.evaluate((t) => { document.querySelector("#chatInput").value = t; document.querySelector("#composer").requestSubmit(); }, text);
+    const pressStop = (p) => p.evaluate(() => document.querySelector("#composer").requestSubmit());
+    const until = (p, fn, ms = 15000, ...args) => p.waitForFunction(fn, { timeout: ms, polling: 50 }, ...args).then(() => true, () => false);
+    const idle = (p, ms) => until(p, () => S.chat.state === "idle" && !S.chat.turn, ms);
+    const liveText = (p) => p.evaluate(() => document.querySelector("#chatMsgs [data-live]")?.innerText.trim() || "");
+    // Connects a tab that is on the Connect page, as a person would
+    // (tried again until the host answers, after a restart). Polled on a timer: a tab in the background gets no
+    // animation frames, which waitForFunction uses by default.
+    async function reconnectTab(p) {
+        for (let i = 0; i < 15; i++) {
+            await p.evaluate((port) => { S.robot.status = false; cfHost.value = "127.0.0.1"; cfPort.value = port; cfToken.value = "dev"; cfSubmit.click(); }, ROBOT_PORT);
+            if (await until(p, () => C.connected && S.robot.status === true && S.chat.known, 2000)) return;
+        }
+        throw new Error("couldn't reconnect a tab");
+    }
 
     // ---- Start-up ----
     await sleep(1500);
@@ -198,16 +255,21 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     v = await all();
     check("the screen's slider, host_vol:70: every tab at 70", v.every((x) => x.sound.volume === 70), J(v.map((x) => x.sound)));
     check("nothing the host writes back is a host_* line", !lines.some((l) => l.startsWith("host_")), J(lines));
+    const micOnLabel = await micLabel(A);
     await click(A, "quickMic");
     await sleep(500);
     lines = newLines();
     b = await B.evaluate(view);
     check("A mic off: B follows, the screen gets mic_mute:on", b.micOn === false && lines.includes("mic_mute:on"), J({ b: b.micOn, lines }));
+    let micLabels = await Promise.all([A, B].map(micLabel));
+    check("RV1: the mic button reads \"Mute mic\", and \"Unmute mic\" in every tab once the mic is off", micOnLabel === "Mute mic" && micLabels.every((t) => t === "Unmute mic"), J({ micOnLabel, micLabels }));
     inject("host_mic");
     await sleep(600);
     lines = newLines();
     v = await all();
     check("the screen's mic button: every tab mic on, the screen gets mic_mute:off", v.every((x) => x.micOn === true) && lines.includes("mic_mute:off"), J({ v: v.map((x) => x.micOn), lines }));
+    micLabels = await Promise.all([A, B].map(micLabel));
+    check("RV1: …and \"Mute mic\" again in every tab once it's on", micLabels.every((t) => t === "Mute mic"), J(micLabels));
 
     // ---- Mute sticks (review C1) ----
     await sleep(2000);
@@ -224,6 +286,8 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await A.evaluate(() => userSet("sound.muted", true));
     await sleep(500);
     await A.evaluate(() => { ACTIONS.savePreset.run(); $("#presetName").value = "Muted"; $("#presetForm").requestSubmit(); });
+    check("RV3: the Presets button is hidden; Reset everything stays",
+        await A.evaluate(() => document.querySelector("#presetBtn").offsetParent === null && document.querySelector('[data-act="resetAll"]').offsetParent !== null));
     check("the preset was saved muted", await A.evaluate(() => PRESETS.find((p) => p.name === "Muted")?.snap.sound.muted === true));
     await A.evaluate(() => userSet("sound.muted", false));
     await sleep(2200);
@@ -245,6 +309,28 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     await sleep(600);
     b = await B.evaluate(view);
     check("ring and button light follow in B", b.ring === "solid" && b.led === "pulse", J(b));
+
+    // ---- The ring's colour in a tab that connects later, or reconnects (RB1/RC4) ----
+    const ringA = await ringOf(A);
+    const ctxE = await browser.createBrowserContext();
+    const E = await open(ctxE, "E");
+    const ringE = await ringOf(E);
+    check("ring: a tab that connects later shows the colour set in A (ring.status current_params), not its own default",
+        ringE.mode === "solid" && J(ringE.rgb) === J(ringA.rgb) && (await sentBy(E)).some((s) => s.verb === "ring.status"), J({ ringA, ringE }));
+    await E.close();
+    await ctxE.close();
+    await A.evaluate(() => send("ring.mode", { mode: "pulse", params: { rgb: [200, 100, 0], period_ms: 1500 } }));
+    await sleep(500);
+    let ringB = await ringOf(B);
+    check("ring: a colour sent as rgb shows in B from the ring.mode event", ringB.mode === "pulse" && J(ringB.rgb) === J([200, 100, 0]), J(ringB));
+    await reconnectBy(B);
+    ringB = await ringOf(B);
+    check("ring: B disconnected and connected again shows the robot's colour (sent as rgb), not its own default", ringB.mode === "pulse" && J(ringB.rgb) === J([200, 100, 0]), J(ringB));
+    await A.evaluate(() => send("ring.off"));
+    await sleep(300);
+    await reconnectBy(B);
+    ringB = await ringOf(B);
+    check("ring: after ring.off (current_mode null) a tab connecting again shows the ring off", ringB.mode === "off", J(ringB));
 
     // ---- The screen restarts ----
     await click(A, "sel:face");
@@ -279,6 +365,353 @@ const robotMuted = () => send("audio.volume.get").then((a) => a?.result?.muted);
     check("Stop all whose stop socket closes before the ack: back to \"Stop all\", not stuck on \"Stopping\"",
         hasCtl && spinning.busy && after.text === "Stop all" && !after.busy, J({ hasCtl, spinning, after }));
     check("…and the closed stop socket is dropped, the main connection stays", await A.evaluate(() => C.ctl === null && C.connected));
+
+
+    // ---- Chat (step 3) ----
+    const toChat = (p) => p.evaluate(() => go("chat"));
+    await Promise.all([A, B].map(toChat));
+    await sleep(300);
+    let ca = await cv(A), cb = await cv(B);
+    check("chat: a robot without chats opens a blank new chat in every tab", ca.openId === null && cb.openId === null && ca.title === "New chat" && ca.empty !== "", J({ ca, cb }));
+    check("chat: the mic and attach buttons are hidden", await A.evaluate(() => document.querySelector("#micBtn").hidden && document.querySelector('[data-act="attach"]').hidden));
+
+    // A question from A: both tabs show it once, and the same answer streaming in, then the whole answer
+    setOllama({ mode: "slow", slow_delay: 0.35 });
+    await ask(A, "What is photosynthesis?");
+    const streaming = await until(B, () => (document.querySelector("#chatMsgs [data-live]")?.innerText.trim().length || 0) > 0, 8000);
+    ca = await cv(A); cb = await cv(B);
+    check("chat: the question shows once in A and in B", J(ca.users) === J(["What is photosynthesis?"]) && J(cb.users) === J(["What is photosynthesis?"]), J({ a: ca.users, b: cb.users }));
+    check("chat: B shows the answer streaming in", streaming && lastAi(cb).live && ANSWER.startsWith(lastAi(cb).text.split("\n")[0].slice(0, 20)), J(cb.ais));
+    check("chat: the new chat is the robot's chat in both tabs, marked in the list", ca.openId && ca.openId === cb.openId && ca.activeId === ca.openId && ca.marks === 1 && cb.marks === 1, J({ ca, cb }));
+    check("chat: B shows Stop while A's answer runs, its box disabled with \"The robot is answering\"",
+        cb.button === "Stop" && !cb.buttonOff && cb.inputOff && cb.placeholder === "The robot is answering", J(cb));
+    check("chat: A is blocked the same way", ca.button === "Stop" && ca.inputOff, J(ca));
+    await Promise.all([idle(A), idle(B)]);
+    ca = await cv(A); cb = await cv(B);
+    check("chat: the answer ends with the whole text in both tabs", [ca, cb].every((v) => v.ais.length === 1 && lastAi(v).text === ANSWER && !lastAi(v).live && lastAi(v).status === "done"), J({ a: ca.ais, b: cb.ais }));
+    check("chat: Send is back in both tabs", [ca, cb].every((v) => v.button === "Send" && !v.inputOff), J({ ca, cb }));
+    const chat1 = ca.openId;
+    await shot(A, "chat-done");
+
+    // B stops A's answer
+    await ask(A, "Tell me more");
+    await until(B, () => S.chat.state === "thinking", 5000);
+    await sleep(1200);
+    await pressStop(B);
+    const stoppedFast = await idle(B, 3000);
+    await idle(A, 3000);
+    ca = await cv(A); cb = await cv(B);
+    check("chat: B's Stop ends A's answer at once, in both tabs", stoppedFast && [ca, cb].every((v) => lastAi(v).status === "stopped" && lastAi(v).note === "Stopped." && v.button === "Send"), J({ a: lastAi(ca), b: lastAi(cb) }));
+
+    // Reload A mid-answer, and open tab D mid-answer: both catch up with the text so far, then the rest
+    await A.evaluate(() => { localStorage.setItem("rsc.app.chats", "[]"); localStorage.setItem("rsc.app.prefs", "{}"); });
+    await ask(A, "Once more, please");
+    await until(A, () => (document.querySelector("#chatMsgs [data-live]")?.innerText.trim().length || 0) > 0, 8000);
+    await A.reload({ waitUntil: "load" });
+    check("the browser's old chats and chat settings are removed at load", await A.evaluate(() => localStorage.getItem("rsc.app.chats") === null && localStorage.getItem("rsc.app.prefs") === null));
+    await reconnectTab(A);
+    await toChat(A);
+    const ctxD = await browser.createBrowserContext();
+    const D = await open(ctxD, "D");
+    await D.evaluate(() => go("chat"));
+    const caught = await Promise.all([A, D].map((p) => until(p, () => (document.querySelector("#chatMsgs [data-live]")?.innerText.trim().length || 0) > 0 && S.chat.state === "thinking", 5000)));
+    ca = await cv(A);
+    const cd = await cv(D);
+    check("chat: A reloaded mid-answer shows the robot's chat with the text so far", caught[0] && ca.openId === chat1 && ca.users.length === 3 && lastAi(ca).live, J(ca));
+    check("chat: tab D opened mid-answer catches up the same way", caught[1] && cd.openId === chat1 && cd.users.length === 3 && lastAi(cd).live, J(cd));
+    await Promise.all([idle(A), idle(D)]);
+    ca = await cv(A);
+    const cd2 = await cv(D);
+    check("chat: …and both then show the rest, ending with the whole answer", [ca, cd2].every((v) => lastAi(v).text === ANSWER && lastAi(v).status === "done"), J({ a: lastAi(ca), d: lastAi(cd2) }));
+
+    // A dropped event is recovered by reading the chat again
+    await A.evaluate(() => {
+        window.__origOnMessage = onMessage;
+        window.__dropped = null;
+        onMessage = function (e, main) {
+            if (main && window.__dropped === null) {
+                try { const m = JSON.parse(e.data); if (m.topic === "chat.delta" && m.data.index === 1) { window.__dropped = m.data.text; return; } } catch {}
+            }
+            return window.__origOnMessage(e, main);
+        };
+    });
+    await ask(A, "And a last time");
+    const recovered = await until(A, () => window.__dropped !== null && S.chat.state === "thinking" && !!S.chat.turn && turnText(S.chat.turn).includes(window.__dropped.trim()), 10000);
+    await idle(A);
+    ca = await cv(A);
+    const resynced = await A.evaluate(() => LOG.some((e) => /reading the chat again/.test(e.text)));
+    await A.evaluate(() => { onMessage = window.__origOnMessage; });
+    check("chat: a dropped piece of the answer is noticed and read again before the answer ends", recovered && resynced, J({ recovered, resynced, dropped: await A.evaluate(() => window.__dropped) }));
+    check("chat: …and the final text is complete, nothing doubled", lastAi(ca).text === ANSWER && ca.users.length === 4, J(lastAi(ca)));
+    check("chat: the log has one line per turn, none per piece", await A.evaluate(() => !LOG.some((e) => e.text.startsWith("chat.delta"))));
+    await D.close();
+    await ctxD.close();
+
+    // Browsing doesn't stop the robot; "+" then send makes a new chat that B sees
+    setOllama({ mode: "normal" });
+    await A.evaluate(() => ACTIONS.newChat.run());
+    await ask(A, "Second chat");
+    await idle(A);
+    await sleep(500);
+    ca = await cv(A); cb = await cv(B);
+    const chat2 = ca.openId;
+    check("chat: \"+\" then send makes a new chat; it appears in B's list and B follows it", chat2 && chat2 !== chat1 && cb.list.includes(chat2) && cb.openId === chat2 && ca.list.length === 2, J({ ca, cb }));
+    setOllama({ mode: "slow", slow_delay: 0.25 });
+    await ask(A, "Explain it slowly");
+    await until(A, () => S.chat.state === "thinking", 5000);
+    await sleep(600);
+    await A.evaluate((id) => ACTIONS.openChat.run(id), chat1);
+    await sleep(800);
+    ca = await cv(A);
+    check("chat: opening another chat in A doesn't stop the answer; A shows Stop there and stays", ca.openId === chat1 && ca.state === "thinking" && ca.button === "Stop", J(ca));
+    await idle(B);
+    cb = await cv(B);
+    ca = await cv(A);
+    check("chat: …the answer finishes in its own chat (seen in B), and A stays where it was", lastAi(cb).text === ANSWER && lastAi(cb).status === "done" && ca.openId === chat1, J({ b: lastAi(cb), a: ca.openId }));
+
+    // The chat list as a sidebar (RV12, RQ4a–e): beside the chat on wide screens, a drawer on phones, resizable, remembered
+    const sideOf = (p) => p.evaluate(() => {
+        const page = document.querySelector("#pageChat"), side = document.querySelector("#chatSide"), main = document.querySelector(".chat-main");
+        const btn = document.querySelector("#chatSideBtn"), r = side.getBoundingClientRect();
+        return {
+            open: page.dataset.side === "open" && !!side.offsetParent, expanded: btn.getAttribute("aria-expanded"), btn: !!btn.offsetParent,
+            w: Math.round(r.width), left: Math.round(r.left), mainW: Math.round(main.getBoundingClientRect().width), pageW: page.clientWidth,
+            scrim: !document.querySelector("#chatSideScrim").hidden, saved: JSON.parse(localStorage.getItem("rsc.app.ui") || "{}").chats || null,
+            items: [...document.querySelectorAll("#chatSideList .chat-item")].map((b) => b.dataset.act.slice("openChat:".length)),
+            groups: [...document.querySelectorAll("#chatSideList .side-label")].map((e) => e.textContent),
+            marks: document.querySelectorAll("#chatSideList .robot-mark").length,
+            burgerChats: document.querySelectorAll("#menu .chat-item, #menu [data-act=newChat]").length,
+            pop: document.querySelectorAll("#chatPop, #chatPickBtn").length,
+            plus: !!document.querySelector(".chat-head .chat-new").offsetParent,
+        };
+    });
+    // Drags the sidebar's edge by dx with the mouse, as a person would
+    async function dragEdge(p, dx) {
+        await p.bringToFront();
+        const [x, y] = await p.evaluate(() => { const r = document.querySelector("#chatSideGrip").getBoundingClientRect(); return [r.left + r.width / 2, r.top + 150]; });
+        await p.mouse.move(x, y);
+        await p.mouse.down();
+        await p.mouse.move(x + dx, y, { steps: 6 });
+        await p.mouse.up();
+        return (await sideOf(p)).w;
+    }
+    let sd = await sideOf(A);
+    check("sidebar: on a wide screen the chats are beside the conversation, open at first, by day, the robot's chat marked",
+        sd.open && sd.expanded === "true" && sd.btn && sd.w === 260 && sd.items.length === 2 && sd.items.includes(chat1) && sd.items.includes(chat2) && sd.groups[0] === "Today" && sd.marks === 1, J(sd));
+    check("sidebar: no chat dropdown, no chats in the burger menu, and no \"+\" by the name on a wide screen", sd.pop === 0 && sd.burgerChats === 0 && !sd.plus, J(sd));
+    await clickSel(A, "#chatSideBtn");
+    const wideClosed = await sideOf(A);
+    await clickSel(A, "#chatSideBtn");
+    sd = await sideOf(A);
+    check("sidebar: its button closes it (the chat takes the whole width) and opens it again, on a wide screen",
+        !wideClosed.open && wideClosed.expanded === "false" && wideClosed.mainW === wideClosed.pageW && sd.open && sd.expanded === "true" && sd.mainW < sd.pageW, J({ wideClosed, sd }));
+    await clickSel(A, `#chatSideList [data-act="openChat:${chat2}"]`);
+    await sleep(600);
+    ca = await cv(A);
+    sd = await sideOf(A);
+    check("sidebar: picking a chat opens it; on a wide screen the sidebar stays open", ca.openId === chat2 && ca.users.length > 0 && sd.open, J({ open: ca.openId, sd }));
+    await clickSel(A, '#chatSide [data-act="newChat"]');
+    ca = await cv(A);
+    check("sidebar: \"New chat\" shows a blank chat", ca.openId === null && ca.title === "New chat", J(ca));
+    const widths = [await dragEdge(A, 100), await dragEdge(A, 400), await dragEdge(A, -600)];
+    await A.evaluate(() => document.querySelector("#chatSideGrip").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    sd = await sideOf(A);
+    check("sidebar: dragging its edge resizes it within 180–480 px; double-clicking the edge goes back to 260 px",
+        J(widths) === J([360, 480, 180]) && sd.w === 260 && sd.saved?.w === 260, J({ widths, sd }));
+
+    // On a phone: a drawer over the chat, closed at first
+    await A.setViewport({ width: 390, height: 760 });
+    await sleep(200);
+    sd = await sideOf(A);
+    check("sidebar: on a phone it starts closed, its button shows, and so does the \"+\" by the name", !sd.open && sd.expanded === "false" && sd.btn && sd.plus, J(sd));
+    await clickSel(A, "#chatSideBtn");
+    sd = await sideOf(A);
+    const btnFree = await A.evaluate(() => { const r = document.querySelector("#chatSideBtn").getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("#chatSideBtn") !== null; });
+    check("sidebar: on a phone its button opens it as a drawer over the chat (the chat keeps its width), and stays reachable",
+        sd.open && sd.scrim && sd.left === 0 && sd.mainW === sd.pageW && sd.w > 200 && sd.w <= sd.pageW - 48 && btnFree, J({ sd, btnFree }));
+    await clickSel(A, `#chatSideList [data-act="openChat:${chat1}"]`);
+    await sleep(600);
+    ca = await cv(A);
+    sd = await sideOf(A);
+    check("sidebar: on a phone picking a chat opens it and closes the drawer", ca.openId === chat1 && !sd.open && !sd.scrim, J({ open: ca.openId, sd }));
+    await clickSel(A, "#chatSideBtn");
+    await A.bringToFront();
+    await A.mouse.click(375, 400);
+    const tapClosed = !(await sideOf(A)).open;
+    await clickSel(A, "#chatSideBtn");
+    await A.keyboard.press("Escape");
+    const escClosed = !(await sideOf(A)).open && await A.evaluate(() => document.activeElement?.id === "chatSideBtn");
+    await clickSel(A, "#chatSideBtn");
+    await clickSel(A, "#chatSideBtn");
+    const btnClosed = !(await sideOf(A)).open;
+    check("sidebar: on a phone the drawer closes on a tap outside, on Escape, and with its button", tapClosed && escClosed && btnClosed, J({ tapClosed, escClosed, btnClosed }));
+    await A.setViewport({ width: 1280, height: 860 });
+    await sleep(200);
+    sd = await sideOf(A);
+    check("sidebar: back on a wide screen it is open again (the drawer doesn't change the wide setting)", sd.open && sd.w === 260, J(sd));
+
+    // Closed and dragged wider, then reloaded: both kept in this browser (rsc.app.ui)
+    await dragEdge(A, 50);
+    await clickSel(A, "#chatSideBtn");
+    await A.reload({ waitUntil: "load" });
+    await reconnectTab(A);
+    await toChat(A);
+    const afterReload = await sideOf(A);
+    await clickSel(A, "#chatSideBtn");
+    sd = await sideOf(A);
+    check("sidebar: closed and its width survive a reload (rsc.app.ui); opened again it has the dragged width",
+        !afterReload.open && afterReload.saved?.open === false && afterReload.saved?.w === 310 && sd.open && sd.w === 310, J({ afterReload, sd }));
+    await A.evaluate(() => document.querySelector("#chatSideGrip").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    await clickSel(A, `#chatSideList [data-act="openChat:${chat1}"]`);
+    await sleep(600);
+
+    // Deleting, from the sidebar
+    await clickSel(A, `#chatSideList [data-act="deleteChat:${chat1}"]`);
+    check("sidebar: a chat's delete button asks first",
+        await A.evaluate(() => !document.querySelector("#confirmBg").hidden && /Delete this chat/.test(document.querySelector("#confirmH").textContent)));
+    await click(A, "confirmGo");
+    await sleep(800);
+    ca = await cv(A); cb = await cv(B);
+    check("chat: a chat deleted in A disappears from B's list; A goes to a blank chat", !cb.list.includes(chat1) && cb.list.includes(chat2) && ca.openId === null, J({ ca: ca.list, cb: cb.list, open: ca.openId }));
+    await A.evaluate(() => go("settings"));
+    await click(A, "deleteAllChats");
+    await click(A, "confirmGo");
+    await sleep(800);
+    cb = await cv(B);
+    check("chat: Delete all chats empties B's list, and B shows a blank chat", cb.list.length === 0 && cb.openId === null && cb.activeId === null, J(cb));
+
+    // Settings: the system prompt is saved on the robot
+    await B.evaluate(() => go("settings"));
+    const promptOf = (p) => p.evaluate(() => ({ draft: S.settings.draft, prompt: S.settings.prompt, def: S.settings.defaultPrompt, box: document.querySelector("#setPrompt").value }));
+    let pa = await promptOf(A);
+    check("settings: the system prompt box shows the robot's default", pa.def.length > 0 && pa.box === pa.def, J(pa));
+    await A.evaluate(() => { const t = document.querySelector("#setPrompt"); t.value = "Answer like a pirate."; t.dispatchEvent(new Event("input", { bubbles: true })); });
+    await click(A, "savePrompt");
+    await sleep(700);
+    let pb = await promptOf(B);
+    check("settings: a prompt saved in A appears in B", pb.prompt === "Answer like a pirate." && pb.box === "Answer like a pirate.", J(pb));
+    await click(B, "resetPrompt");
+    await sleep(700);
+    pa = await promptOf(A); pb = await promptOf(B);
+    check("settings: Reset to default restores the default in both tabs", [pa, pb].every((x) => x.box === x.def && (x.prompt === "" || x.prompt === x.def)), J({ pa, pb }));
+    await setInput(A, "settings.onboarding", false);
+    await sleep(600);
+    check("settings: the onboarding switch saves on the robot and follows in B", (await B.evaluate(() => S.settings.onboarding)) === false);
+    await setInput(A, "settings.onboarding", true);
+
+    // Research mode from the custom command: the label in every tab, and the robot's chat cleared (P2)
+    setOllama({ mode: "normal" });
+    await Promise.all([A, B].map(toChat));
+    await ask(A, "Before the study");
+    await idle(A);
+    await sleep(400);
+    cb = await cv(B);
+    const hadChat = cb.activeId !== null && cb.openId === cb.activeId;
+    await A.evaluate(() => { go("console"); selectPart("advanced"); });
+    await A.evaluate(() => { document.querySelector("#c-custom-verb").value = "research.set"; document.querySelector("#c-custom-args").value = '{"measure": true, "participant": "P07"}'; });
+    await click(A, "customSend");
+    await sleep(800);
+    const chips = await Promise.all([A, B].map((p) => p.evaluate(() => { const c = document.querySelector("#tbResearch"); return c.hidden ? "" : c.textContent; })));
+    check("research: the label shows \"Research · P07\" in both tabs", chips.every((t) => t === "Research · P07"), J(chips));
+    const header = [];
+    for (const w of [1280, 760, 600, 521, 440, 390]) {
+        await A.setViewport({ width: w, height: 860 });
+        header.push(await A.evaluate((w) => {
+            const box = (e) => e.getBoundingClientRect(), logo = document.querySelector(".tb-logo"), title = box(document.querySelector("#tbTitle"));
+            const shown = [...document.querySelectorAll(".tb-robot > *")].filter((e) => e.offsetParent && box(e).width > 0);
+            const research = document.querySelector("#tbResearch");
+            return { w, research: !!research.offsetParent && box(research).top >= title.bottom - 1,
+                clear: !logo.offsetParent || shown.every((e) => box(e).right <= box(logo).left) };
+        }, w));
+    }
+    await A.setViewport({ width: 1280, height: 860 });
+    check("RV4: the header chips sit on a second line under the title, clear of the logo, at every width", header.every((h) => h.research && h.clear), J(header));
+    cb = await cv(B);
+    check("research: a new participant clears the robot's chat; B shows a blank chat", hadChat && cb.activeId === null && cb.openId === null, J(cb));
+    await A.evaluate(() => send("research.set", { measure: false, participant: "" }));
+    await sleep(500);
+    check("research: the label goes when measuring is off", await B.evaluate(() => document.querySelector("#tbResearch").hidden));
+
+    // The model failing: a clear message, and the composer free again
+    await A.evaluate(() => go("chat"));
+    for (const [mode, how] of [["404", "model_missing"], ["down", ""]]) {
+        setOllama({ mode });
+        const aisBefore = (await cv(A)).ais.length;
+        await ask(A, `Question with Ollama ${mode}`);
+        // Its own answer must have ended: idle() alone can be true before the question's turn has started
+        await until(A, (n) => { const m = document.querySelectorAll("#chatMsgs .msg.ai"); return m.length > n && !!m[m.length - 1].dataset.status; }, 12000, aisBefore);
+        await idle(A, 12000);
+        ca = await cv(A);
+        check(`chat: with Ollama ${mode === "404" ? "missing the model (404)" : "down"}: a clear message, and Send is free again`,
+            lastAi(ca).status === "failed" && lastAi(ca).note.length > 10 && (!how || lastAi(ca).note === REASONS_TEXT[how]) && ca.button === "Send" && !ca.inputOff, J(lastAi(ca)));
+    }
+    setOllama({ mode: "stall" });
+    await ask(A, "Question with Ollama stalled");
+    await until(A, () => S.chat.state === "thinking", 5000);
+    await sleep(1000);
+    const dots = await A.evaluate(() => !!document.querySelector("#chatMsgs .dots"));
+    await pressStop(A);
+    const unstalled = await idle(A, 2000);
+    ca = await cv(A);
+    check("chat: with Ollama stalled, the answer waits with dots and Stop ends it at once; Send is free again", dots && unstalled && lastAi(ca).status === "stopped" && ca.button === "Send", J({ dots, unstalled, ai: lastAi(ca) }));
+
+    // ---- Stop all (RV7/RV9): a flipper, the ring, the button light and an answer, stopped from B ----
+    const robotParts = (p) => p.evaluate(async () => {
+        const ps = (await send("peripherals.status"))?.result || {}, rs = (await send("ring.status"))?.result || {}, vol = (await send("audio.volume.get"))?.result || {};
+        return { left: ps.flippers?.left?.speed, ring: rs.current_mode, params: rs.current_params, led: ps.button_led?.mode, volume: vol.volume, muted: vol.muted };
+    });
+    await ask(A, "Question for Stop all");
+    const asking = await until(A, () => S.chat.state === "thinking", 5000);
+    await A.evaluate(() => { userSet("flip.left", 40); userSet("ring.hex", "#ff8800"); userSet("led.mode", "pulse"); });
+    await B.evaluate(() => go("console"));
+    await sleep(1200);
+    const running = await robotParts(B);
+    await clearSent(B);
+    await click(B, "stopAll");
+    const ended = await Promise.all([A, B].map((p) => idle(p, 3000)));
+    await until(B, () => !document.querySelector("#stopAll").hasAttribute("aria-busy"), 3000);
+    await sleep(800);
+    const stoppedParts = await robotParts(B);
+    const sentStop = (await sentBy(B)).map((s) => s.verb);
+    check("Stop all: everything was running first (flipper, ring, button light, answer)",
+        asking && running.left !== 0 && running.ring === "solid" && running.led === "pulse", J(running));
+    check("Stop all: B sends robot.stop_all, not flipper.stop_all", sentStop.includes("robot.stop_all") && !sentStop.includes("flipper.stop_all"), J(sentStop));
+    check("Stop all: on the robot the flipper, ring and button light are stopped; volume and mute unchanged",
+        stoppedParts.left === 0 && stoppedParts.ring === "off" && J(stoppedParts.params) === "{}" && stoppedParts.led === "off" && stoppedParts.volume === running.volume && stoppedParts.muted === running.muted, J({ running, stoppedParts }));
+    const tabsAfter = await Promise.all([A, B, C].map((p) => p.evaluate(() => ({ left: S.flip.left, right: S.flip.right, ring: S.ring.mode, led: S.led.mode, chat: S.chat.state }))));
+    check("Stop all: every tab shows the flippers stopped, the ring and button light off, and no answer running",
+        tabsAfter.every((t) => t.left === 0 && t.right === 0 && t.ring === "off" && t.led === "off" && t.chat === "idle"), J(tabsAfter));
+    ca = await cv(A);
+    check("Stop all: the answer ends as stopped (\"Stopped.\") and Send is free again", ended.every(Boolean) && lastAi(ca).status === "stopped" && lastAi(ca).note === "Stopped." && ca.button === "Send", J({ ended, ai: lastAi(ca) }));
+    check("Stop all: the button is back to \"Stop all\" once the robot confirms", (await B.evaluate(() => document.querySelector("#stopAll").textContent.trim())) === "Stop all");
+    await B.evaluate(() => { S.robot.verbs.delete("robot.stop_all"); render(); });
+    await clearSent(B);
+    await click(B, "stopAll");
+    await sleep(800);
+    const sentOld = (await sentBy(B)).map((s) => s.verb);
+    check("Stop all on a host without robot.stop_all sends flipper.stop_all, as before", sentOld.includes("flipper.stop_all") && !sentOld.includes("robot.stop_all"), J(sentOld));
+    await B.evaluate(() => { S.robot.verbs.add("robot.stop_all"); render(); });
+    setOllama({ mode: "normal" });
+
+    // The host restarts: the console reconnects by itself within 30 s, or goes to the Connect page
+    await Promise.all([A, B].map(toChat));
+    const before = await cv(A);
+    await restartHost(2500);
+    const bar = await until(A, () => !document.querySelector("#reconnectBar").hidden, 3000);
+    const back = await Promise.all([A, B].map((p) => until(p, () => C.connected && S.chat.known && document.querySelector("#reconnectBar").hidden, 20000)));
+    ca = await cv(A);
+    check("reconnect: a host restarted within 30 s shows \"Reconnecting…\", then comes back on its own", bar && back.every(Boolean) && (await A.evaluate(() => S.view)) === "chat", J({ bar, back }));
+    check("reconnect: …showing the same chat", ca.openId === before.openId && ca.users.length === before.users.length, J({ before: before.openId, after: ca.openId }));
+    const down = restartHost(40000);
+    await sleep(25000);
+    const trying = await Promise.all([A, B].map((p) => p.evaluate(() => C.reconnecting && S.view === "chat")));
+    const gaveUp = await Promise.all([A, B].map((p) => until(p, () => S.view === "connect", 12000)));
+    const note = await A.evaluate(() => document.querySelector("#connectNote").textContent);
+    check("reconnect: a host stopped for longer: still trying at 25 s, then the Connect page", trying.every(Boolean) && gaveUp.every(Boolean) && /Lost the connection/.test(note), J({ trying, gaveUp, note }));
+    await down;
+    await sleep(2500);
+    await Promise.all([A, B].map(reconnectTab));
+    newLines();
 
     // ---- Power ----
     setPower("refuse");

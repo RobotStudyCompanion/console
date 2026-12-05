@@ -37,6 +37,17 @@ function stopMotion() {
     S.flip.right = 0;
     return send("flipper.stop_all", {}, { urgent: true });
 }
+// Stop all (RV7/RV9, Kevin 20 Nov): robot.stop_all stops everything that moves, lights, plays, records or answers,
+// and each part's own event (flipper state, ring.mode off, button_led.state, chat.done) then updates every console.
+// A robot whose rsc-host doesn't have it stops only the flippers, as before. Volume and mute stay as they are.
+const hasStopAll = () => supports("robot.stop_all");
+function stopEverything() {
+    if (!hasStopAll()) return stopMotion();
+    S.cal.holding = false;
+    S.flip.left = 0;
+    S.flip.right = 0;
+    return send("robot.stop_all", {}, { urgent: true });
+}
 
 // ---- Controls ----
 // One entry per control, keyed by its path in S (the data-k of its inputs). Every field is optional:
@@ -90,10 +101,11 @@ const CONTROLS = {
     "mic.boostL": mixerControl("boostL"),
     "mic.boostR": mixerControl("boostR"),
     "mic.capture": mixerControl("capture"),
-    // Settings page: kept in this browser
+    // Settings page. The theme is this browser's; the rest is saved on the robot, for every console (S3-50).
+    // The system prompt is sent only with Save (js/chat.js), because each save changes the robot for everyone.
     "ui.theme": { apply: () => { saveUI(); applyTheme(); } },
-    "prefs.systemPrompt": { apply: savePrefs },
-    "prefs.onboarding": { apply: savePrefs },
+    "settings.draft": { verb: "settings.set", off: () => !S.settings.known },
+    "settings.onboarding": { verb: "settings.set", off: () => !S.settings.known, apply: () => send("settings.set", { onboarding: S.settings.onboarding }) },
 };
 
 // Sets the volume without touching mute (plain audio.volume unmutes). A daemon from before `unmute` existed

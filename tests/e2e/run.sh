@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Runs the end-to-end checks: rsc-host's fake backend (from ../host) with a fake screen, this console on a
-# local server, and e2e.js in a headless browser. Exit code 0 when every check passes.
+# Runs the end-to-end checks: rsc-host's fake backend (from ../host) with a fake screen, the host's fake Ollama
+# (../host/tests/fake_ollama.py), this console on a local server, and e2e.js in a headless browser. Exit code 0
+# when every check passes.
 #
-#   tests/e2e/run.sh                 # host from ../host, ports 8798 (robot) and 8124 (console)
+#   tests/e2e/run.sh                 # host from ../host, ports 8798 (robot), 8124 (console), 8797 (fake Ollama)
 #   SHOTS=/some/dir tests/e2e/run.sh # also save screenshots there
 #
-# Settings (environment): HOST_DIR, PYTHON (needs the host's packages), ROBOT_PORT, CONSOLE_PORT, CHROME.
+# Settings (environment): HOST_DIR, PYTHON (needs the host's packages), ROBOT_PORT, CONSOLE_PORT, OLLAMA_PORT, CHROME.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -13,28 +14,43 @@ CONSOLE_DIR="$(cd "$HERE/../.." && pwd)"
 HOST_DIR="${HOST_DIR:-$(cd "$CONSOLE_DIR/../host" && pwd)}"
 ROBOT_PORT="${ROBOT_PORT:-8798}"
 CONSOLE_PORT="${CONSOLE_PORT:-8124}"
+OLLAMA_PORT="${OLLAMA_PORT:-8797}"
 if [ -z "${PYTHON:-}" ]; then
     if [ -x "$HOME/reachy-env/bin/python" ]; then PYTHON="$HOME/reachy-env/bin/python"; else PYTHON=python3; fi
 fi
 
-for port in "$ROBOT_PORT" "$CONSOLE_PORT"; do
+for port in "$ROBOT_PORT" "$CONSOLE_PORT" "$OLLAMA_PORT"; do
     if ss -ltn | grep -q ":$port "; then echo "port $port is already in use" >&2; exit 2; fi
 done
 
 RUN="$(mktemp -d -t rsc-e2e.XXXXXX)"
 mkdir -p "$RUN/ctl" "$RUN/state"
 touch "$RUN/ctl/answer_vol"
+echo '{"mode": "normal"}' > "$RUN/ctl/ollama.json"
 pids=()
 cleanup() {
-    # The fake backend ignores SIGTERM, so stop everything with SIGKILL
+    # The fake backend ignores SIGTERM, so stop everything with SIGKILL: the loop that restarts the host first
     for pid in "${pids[@]}"; do kill -9 "$pid" 2>/dev/null || true; done
-    wait 2>/dev/null || true
+    [ -s "$RUN/ctl/host.pid" ] && kill -9 "$(cat "$RUN/ctl/host.pid")" 2>/dev/null || true
+    # Waited for quietly, so bash doesn't print the killed loop's whole command
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
     if [ "${KEEP:-}" != 1 ]; then rm -rf -- "$RUN"; else echo "logs kept in $RUN"; fi
 }
 trap cleanup EXIT
 
-(cd "$HOST_DIR" && RSC_HOST_TOKEN=dev RSC_HOST_ADVERTISE=false RSC_HOST_BACKEND=fake RSC_HOST_PORT="$ROBOT_PORT" \
-    RSC_HOST_STATE_DIR="$RUN/state" PYTHONDONTWRITEBYTECODE=1 exec "$PYTHON" "$HERE/harness.py" "$HOST_DIR" "$RUN/ctl") > "$RUN/host.log" 2>&1 &
+# The fake Ollama the host's chat talks to; e2e.js changes its mode through ctl/ollama.json
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$HOST_DIR/tests/fake_ollama.py" --port "$OLLAMA_PORT" --control "$RUN/ctl/ollama.json" > "$RUN/ollama.log" 2>&1 &
+pids+=($!)
+# The host. When e2e.js kills it (to check reconnecting), it starts again at once, or once ctl/hold is removed.
+# It keeps its state folder, so its chats survive, as on the robot.
+(cd "$HOST_DIR" && while :; do
+    while [ -e "$RUN/ctl/hold" ]; do sleep 0.2; done
+    RSC_HOST_TOKEN=dev RSC_HOST_ADVERTISE=false RSC_HOST_BACKEND=fake RSC_HOST_PORT="$ROBOT_PORT" \
+        RSC_HOST_OLLAMA_URL="http://127.0.0.1:$OLLAMA_PORT" RSC_HOST_STATE_DIR="$RUN/state" PYTHONDONTWRITEBYTECODE=1 \
+        "$PYTHON" "$HERE/harness.py" "$HOST_DIR" "$RUN/ctl" >> "$RUN/host.log" 2>&1 &
+    echo $! > "$RUN/ctl/host.pid"
+    wait $! || true
+done) 2>> "$RUN/host.log" &
 pids+=($!)
 (cd "$CONSOLE_DIR" && exec python3 -c "
 import http.server as h, sys
@@ -44,7 +60,7 @@ h.test(HandlerClass=h.SimpleHTTPRequestHandler, port=int(sys.argv[1]), bind='127
 pids+=($!)
 
 for _ in $(seq 75); do
-    if ss -ltn | grep -q ":$ROBOT_PORT " && ss -ltn | grep -q ":$CONSOLE_PORT "; then break; fi
+    if ss -ltn | grep -q ":$ROBOT_PORT " && ss -ltn | grep -q ":$CONSOLE_PORT " && ss -ltn | grep -q ":$OLLAMA_PORT "; then break; fi
     sleep 0.2
 done
 if ! ss -ltn | grep -q ":$ROBOT_PORT "; then echo "the fake robot didn't start:" >&2; tail -20 "$RUN/host.log" >&2; exit 2; fi

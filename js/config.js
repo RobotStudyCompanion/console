@@ -10,9 +10,10 @@ const K = {
     ui: "rsc.app.ui",
     log: "rsc.app.log",
     presets: "rsc.app.presets",
-    chats: "rsc.app.chats",
-    prefs: "rsc.app.prefs",
 };
+// Keys of earlier versions, removed at every start: chats and the chat settings live on the robot since step 3
+// (S3-45, S3-50). Nothing in them is moved: the browser's chats only ever held questions and error lines.
+const OLD_KEYS = ["rsc.app.chats", "rsc.app.prefs"];
 
 // Verbs at host 3337185 (host.md §2.4). Only a fallback for the custom command
 // list: once connected, the robot's own `status.verbs` is used.
@@ -29,6 +30,8 @@ const SWATCHES = [["Red", 255, 0, 0], ["Orange", 255, 100, 0], ["Yellow", 255, 2
     ["Blue", 0, 80, 255], ["Purple", 150, 0, 255], ["Pink", 255, 0, 120], ["White", 255, 255, 255]];
 
 // The button LED's pulse and breathe are both smooth fades on the robot; different speeds tell them apart
+// The chat list's width in px when dragged (RQ4d, Kevin 21 Nov); double-clicking its edge goes back to `def`
+const CHAT_SIDE = { min: 180, max: 480, def: 260 };
 const LED_PERIOD = { pulse: 800, breathe: 4000 };
 
 // The moods the screen's firmware knows (RobotStudyCompanion/cyd), drawn on the robot and on the buttons

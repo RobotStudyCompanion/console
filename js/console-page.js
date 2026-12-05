@@ -5,12 +5,13 @@
 function quickHTML() {
     const muted = S.sound.muted, micOn = S.mic.on;
     return `<button type="button" class="qa" data-act="quickMute" aria-pressed="${muted}"><svg class="ic"><use href="#${muted ? "i-speaker-off" : "i-speaker"}"/></svg>${muted ? "Unmute speaker" : "Mute speaker"}</button>` +
-        `<button type="button" class="qa" data-act="quickMic" aria-pressed="${!micOn}"><svg class="ic"><use href="#${micOn ? "i-mic" : "i-mic-off"}"/></svg>${micOn ? "Turn mic off" : "Turn mic on"}</button>`;
+        `<button type="button" class="qa" data-act="quickMic" aria-pressed="${!micOn}"><svg class="ic"><use href="#${micOn ? "i-mic" : "i-mic-off"}"/></svg>${micOn ? "Mute mic" : "Unmute mic"}</button>`;
 }
 const toolsHTML = () => `<div class="stage-tools">
     <div class="tools-row">
         <span class="tools-quick" data-slot="quick">${quickHTML()}</span>
-        <div class="pop-wrap">
+        <!-- Presets are hidden for now (RV3/RC3, Kevin 21 Nov); the code stays, and Reset everything uses it -->
+        <div class="pop-wrap" hidden>
             <button type="button" class="btn sm" id="presetBtn" data-act="presets" aria-haspopup="menu" aria-expanded="false" aria-controls="presetPop">Presets<svg class="ic chev"><use href="#i-chev"/></svg></button>
             <div class="pop" id="presetPop" role="menu" aria-label="Presets" hidden></div>
         </div>
@@ -159,7 +160,7 @@ document.addEventListener("toggle", (e) => {
 Object.assign(ACTIONS, {
     sel: { run: (arg) => selectPart(arg) },
     flip: { run: (arg) => { const [id, dir] = arg.split(":"); userSet("flip." + id, Number(dir) * SPEEDS[S.ui.speed]); } },
-    stopAll: { verb: "flipper.stop_all", run: (arg, el) => { stopping(el, stopMotion()); render(); } },
+    stopAll: { verb: () => (hasStopAll() ? "robot.stop_all" : "flipper.stop_all"), run: (arg, el) => { stopping(el, stopEverything()); render(); } },
     ringColour: { verb: "ring.mode", run: (arg) => userSet("ring.hex", rgbHex(...arg.split(",").map(Number))) },
     mood: { verb: "cyd.mood", run: (arg) => { setMood(arg); render(); } },
     // The drawing blinks too; the animation loop draws it

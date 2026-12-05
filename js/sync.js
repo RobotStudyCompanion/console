@@ -7,9 +7,14 @@ async function syncFromRobot() {
     if (st?.ok) {
         S.robot.version = st.result?.version || "";
         S.robot.verbs = new Set(st.result?.verbs || []);
+        S.robot.startupCount = st.result?.startup_count ?? null;
     }
     const ps = await send("peripherals.status");
     if (ps?.ok && ps.result) applyPeripherals(ps.result);
+    if (supports("ring.status")) {
+        const rs = await send("ring.status");
+        if (rs?.ok && rs.result) applyRingStatus(rs.result);
+    }
     S.robot.status = true;
     if (!S.robot.simulated && supports("system.power_status")) {
         const pw = await send("system.power_status");
@@ -26,8 +31,17 @@ async function syncFromRobot() {
         const d = await send("audio.devices");
         if (d?.ok) S.sound.device = deviceName(d.result);
     }
+    if (supports("settings.get")) {
+        const g = await send("settings.get");
+        if (g?.ok && g.result) applySettings(g.result);
+    }
+    if (supports("research.status")) {
+        const r = await send("research.status");
+        if (r?.ok && r.result) applyResearch(r.result);
+    }
     renderRobotInfo();
     refreshPanel();
+    await resyncChat();
 }
 function applyPeripherals(p) {
     S.robot.backend = p.backend || "";
@@ -47,6 +61,25 @@ function applyPeripherals(p) {
     if (!(p.cyd && p.cyd.available)) missing.push("screen");
     if (!(p.state && p.state.available)) missing.push("saved settings");
     S.robot.missing = missing;
+}
+// The ring's colour from params as they were sent to ring.mode: r, g, b or rgb (rgb wins, as on the robot).
+// null when they hold no whole colour, e.g. {} while the ring is off.
+function ringColourOf(p) {
+    if (!p || typeof p !== "object") return null;
+    const c = Array.isArray(p.rgb) && p.rgb.length === 3 ? p.rgb : [p.r, p.g, p.b];
+    return c.every((x) => typeof x === "number" && Number.isFinite(x)) ? c.map((x) => clamp(Math.round(x), 0, 255)) : null;
+}
+// A colour the robot has that this console didn't send: shown as it is, at full brightness
+function showRingColour(p) {
+    const c = ringColourOf(p), mine = ringParams();
+    if (c && (c[0] !== mine.r || c[1] !== mine.g || c[2] !== mine.b)) Object.assign(S.ring, { r: c[0], g: c[1], b: c[2], level: 100 });
+}
+// ring.status after connecting (RB1/RC4): the colour too, so a console that connects later shows the robot's
+// colour, not its own default. current_mode is null after ring.off and "off" after ring.mode off; an older host
+// has no current_params, and then only the mode is known.
+function applyRingStatus(r) {
+    if ("current_mode" in r) S.ring.mode = r.current_mode || "off";
+    showRingColour(r.current_params);
 }
 // The screen's face as the host knows it (its cyd.state event): the screen reports it, or an older screen gets what
 // was last sent to it. null means not known.
@@ -89,11 +122,46 @@ function renderRobotInfo() {
     $("#setPort").textContent = String(r.port || "—");
     $("#setVersion").textContent = r.version ? `rsc-host ${r.version}` : "unknown";
     $("#setBackend").textContent = !r.backend ? "unknown" : r.simulated ? "Simulated (rsc-host's fake backend)" : "Real robot";
+    renderResearch();
+    const stop = $("#stopAll");
+    stop._tip = stop.title = hasStopAll() ? "Stop everything that moves, lights, plays, records or answers" : "Stop the flippers";
     const chip = $("#tbReady");
     if (!r.status) { chip.className = "chip"; chip.textContent = "connecting"; chip.title = ""; }
     else if (r.simulated) { chip.className = "chip sim"; chip.textContent = "simulated"; chip.title = "rsc-host's fake backend: every command is answered, but no hardware moves"; }
     else if (r.missing.length) { chip.className = "chip warn"; chip.textContent = `no ${r.missing.join(", ")}`; chip.title = `Not available on this robot: ${r.missing.join(", ")}`; }
     else { chip.className = "chip ok"; chip.textContent = "ready"; chip.title = "Light ring, screen and saved settings all available"; }
+}
+
+// The robot's settings (settings.get, settings.changed). The prompt box follows the robot unless it holds
+// changes not saved yet. An empty system_prompt means the robot uses its default.
+function applySettings(d) {
+    const st = S.settings, shown = st.prompt || st.defaultPrompt, edited = st.known && st.draft !== shown;
+    if (typeof d.default_system_prompt === "string") st.defaultPrompt = d.default_system_prompt;
+    if (typeof d.system_prompt === "string") st.prompt = d.system_prompt;
+    if (typeof d.onboarding === "boolean") st.onboarding = d.onboarding;
+    if (!edited) st.draft = st.prompt || st.defaultPrompt;
+    st.known = true;
+    render();
+}
+// Research mode (research.status, research.changed) and its label in the top bar (L6, S3-52)
+function applyResearch(d) {
+    const r = S.research;
+    if (typeof d.measure === "boolean") r.measure = d.measure;
+    if (typeof d.waiting === "boolean") r.waiting = d.waiting;
+    if ("participant" in d) r.participant = d.participant || "";
+    if (typeof d.log_ok === "boolean") r.logOk = d.log_ok;
+    r.logError = d.log_error || "";
+    r.known = true;
+    renderResearch();
+}
+function renderResearch() {
+    const r = S.research, chip = $("#tbResearch");
+    chip.hidden = !(r.known && (r.measure || r.waiting));
+    const stopped = r.measure && !r.logOk;
+    chip.className = "chip research" + (stopped ? " err" : "");
+    chip.textContent = `Research · ${stopped ? "log stopped" : r.participant || "no participant"}`;
+    chip.title = stopped ? `Research mode is on, but the robot can't write its log${r.logError ? `: ${r.logError}` : ""}`
+        : `Research mode: ${[r.measure && "measuring", r.waiting && "waiting feedback on"].filter(Boolean).join(", ")}`;
 }
 
 // ---- Events from the robot ----
@@ -123,12 +191,8 @@ const ON_EVENT = {
     "flipper.right.state": flipEvent("right"),
     "ring.mode": (d) => {
         S.ring.mode = d.mode || "off";
-        // A colour someone else set: show it as it is, at full brightness
-        const p = d.params || {};
-        if (!fresh("ring") && ["r", "g", "b"].every((c) => typeof p[c] === "number")) {
-            const mine = ringParams();
-            if (p.r !== mine.r || p.g !== mine.g || p.b !== mine.b) Object.assign(S.ring, { r: p.r, g: p.g, b: p.b, level: 100 });
-        }
+        // A colour someone else set
+        if (!fresh("ring")) showRingColour(d.params);
         render();
     },
     "button_led.state": (d) => robotSet("led.mode", d.mode || "off"),
@@ -138,5 +202,14 @@ const ON_EVENT = {
     "cyd.state": applyScreen,
     "system.reboot": powerEvent("reboot"),
     "system.poweroff": powerEvent("poweroff"),
+    "settings.changed": applySettings,
+    "research.changed": applyResearch,
+    // The chat's events (js/chat.js)
+    "chat.turn": (d) => chatTurn(d),
+    "chat.delta": (d) => chatDelta(d),
+    "chat.done": (d) => chatDone(d),
+    "chat.updated": (d) => chatUpdated(d),
+    "chat.active": (d) => setActive(d.conversation_id ?? null),
+    "robot.state": (d) => robotStateEvent(d),
 };
 const applyEvent = (topic, d) => ON_EVENT[topic]?.(d);
