@@ -141,8 +141,9 @@ function drawRobot(t = performance.now()) {
     drawFlipper(svg.querySelector("#rbFlipR"), reduced ? S.flip.right * 0.8 : flipAngle.r);
     // The face the screen reports. A screen that cycles without reporting picks each mood and its timing itself,
     // so the drawing says it's cycling rather than showing a face that would be out of step.
-    // The screen doesn't cycle during the waiting routine, so the label goes until it ends (S7-49).
-    const [mood, faded, name] = faceShown(S.face), label = name === "Cycling" && S.routine?.name === "waiting" ? "" : name;
+    // The screen doesn't cycle during the waiting routine, so the label goes until it ends (S7-49), nor while the welcome
+    // shows its own face (S8-55).
+    const [mood, faded, name] = faceShown(S.face), label = name === "Cycling" && (S.routine?.name === "waiting" || welcomeFace(mood)) ? "" : name;
     const blinking = t < blinkUntil, eyes = svg.querySelector("#rbEyes"), key = [mood, faded, label, blinking].join();
     if (eyes.dataset.key !== key) {
         eyes.dataset.key = key;
@@ -175,6 +176,8 @@ function drawRobot(t = performance.now()) {
     });
     svg.querySelector("#rbMicOff").style.display = S.mic.on ? "none" : "";
     svg.querySelectorAll(".part").forEach((g) => g.classList.toggle("is-sel", g.dataset.part === S.ui.sel));
+    // Only where Start was pressed (S8-34, S8-54)
+    svg.querySelector('[data-part="face"]').classList.toggle("is-smile", isStarter() && inSmileStep());
 }
 let lastT = performance.now();
 function robotLoop(t) {

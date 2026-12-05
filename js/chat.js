@@ -19,7 +19,9 @@ const hasChat = () => supports("chat.send");
 const isUser = (m) => m.role === "user";
 // A blank chat or the robot's current one follows the robot; one opened by hand stays
 const following = () => S.chat.openId === null || S.chat.openId === S.chat.activeId;
+// Busy: nobody can ask. In the welcome there is nothing to stop either: no turn.
 const answering = () => S.chat.state !== "idle";
+const inTurn = () => answering() && S.chat.state !== "welcome";
 const chatTitle = (t) => (t.length > 40 ? t.slice(0, 40) + "…" : t);
 // The chat list's times may be seconds or milliseconds since 1970, or ISO text
 function toMs(v) {
@@ -109,6 +111,13 @@ function chatDone(d) {
     if (c.openId === d.conversation_id) applyDone(c.msgs, d);
     chatChanged();
 }
+// A line of the robot's welcome (step 8): an answer without a question
+function chatSaid(d) {
+    const c = S.chat;
+    if (c.openId !== d.conversation_id || c.msgs.some((m) => m.turn_id === d.turn_id)) return;
+    c.msgs.push({ turn_id: d.turn_id, role: "assistant", text: d.text || "", source: "routine", status: "done", local: true });
+    chatChanged();
+}
 // The same from a row of chat.get, for an answer whose chat.done came before this console connected
 function chatEnded(row, conversationId) {
     const c = S.chat;
@@ -143,10 +152,10 @@ function setActive(id) {
 function robotStateEvent(d) {
     const c = S.chat;
     c.state = d.state || "idle";
-    c.turnId = answering() ? d.turn_id || null : null;
-    if (!answering()) {
+    c.turnId = inTurn() ? d.turn_id || null : null;
+    if (!inTurn()) {
         c.stopping = false;
-        // Idle comes after chat.done. A turn still open here ended without this console seeing it: read it again.
+        // Idle (or welcome) comes after chat.done. A turn still open here ended without this console seeing it: read it again.
         if (c.turn) { c.turn = null; loadOpen({ quiet: true }); }
     }
     chatChanged();
@@ -200,14 +209,14 @@ function applyStatus(r) {
     c.available = r.available !== false;
     c.reason = r.reason || "";
     c.state = r.state || "idle";
-    c.turnId = answering() ? r.turn_id || null : null;
+    c.turnId = inTurn() ? r.turn_id || null : null;
     // Only thinking and speaking can have an answer being written. While speaking it may be finished already: then
     // loadOpen() finds its row ended.
     const writing = c.state === "thinking" || c.state === "speaking";
     if (writing && r.turn_id && !c.done.has(r.turn_id)) {
         if (c.turn?.turn_id !== r.turn_id) c.turn = newTurn(r.turn_id, r.conversation_id);
     } else if (!writing) c.turn = null;
-    if (!answering()) c.stopping = false;
+    if (!inTurn()) c.stopping = false;
     if ("active_id" in r) applyActive(r.active_id ?? null);
 }
 function applyList(r) {
@@ -461,15 +470,16 @@ $("#chatScroll").addEventListener("scroll", () => { if ($("#chatScroll").scrollT
 // their verbs: chat.listen (step 6); files (js/files.js) with chat.file.delete (step 4). Send waits while a picked
 // file is still uploading.
 // While the robot listens, works out what was said or speaks, that shows in place of the message box in every
-// console, whichever chat is open (Kevin, 2 Dec); what was typed there stays.
-const VOICE_STATES = { listening: "Listening…", transcribing: "Working out what you said…", speaking: "Speaking…" };
+// console, whichever chat is open (Kevin, 2 Dec); what was typed there stays. So does the welcome, which has nothing to
+// stop: Send stays, disabled (S8-35).
+const VOICE_STATES = { listening: "Listening…", transcribing: "Working out what you said…", speaking: "Speaking…", welcome: "Welcoming a new user" };
 function renderComposer() {
     const c = S.chat, b = $("#chatSend"), ta = $("#chatInput"), listening = c.state === "listening", voice = VOICE_STATES[c.state] || "";
-    const can = C.connected && hasChat() && c.available, busy = answering();
-    b.innerHTML = busy ? `<svg class="ic"><use href="#i-stop"/></svg><span>${c.stopping ? "Stopping" : "Stop"}</span>` : '<svg class="ic"><use href="#i-send"/></svg><span>Send</span>';
-    b.classList.toggle("primary", !busy);
-    b.disabled = !can || (busy ? !supports("chat.stop") || c.stopping : c.sending || uploading());
-    b.title = listening || c.state === "transcribing" ? "Cancel the question" : busy ? "Stop the robot's answer" : !busy && uploading() ? "Waiting for the files to upload" : "";
+    const can = C.connected && hasChat() && c.available, busy = answering(), stop = inTurn();
+    b.innerHTML = stop ? `<svg class="ic"><use href="#i-stop"/></svg><span>${c.stopping ? "Stopping" : "Stop"}</span>` : '<svg class="ic"><use href="#i-send"/></svg><span>Send</span>';
+    b.classList.toggle("primary", !stop);
+    b.disabled = !can || (stop ? !supports("chat.stop") || c.stopping : busy || c.sending || uploading());
+    b.title = listening || c.state === "transcribing" ? "Cancel the question" : stop ? "Stop the robot's answer" : !busy && uploading() ? "Waiting for the files to upload" : "";
     ta.disabled = !can || busy;
     ta.placeholder = C.connected && S.robot.verbs.size && !hasChat() ? "This robot's software has no chat yet"
         : c.known && !c.available ? "Chat isn't available on this robot" : busy ? "The robot is answering"
@@ -522,7 +532,7 @@ async function sendChat() {
         if (!c.openId && id) moveTo(id);
     } else {
         c.error = !a ? "Not sent: the connection to the robot closed."
-            : a.code === "PERIPHERAL_BUSY" ? "Not sent: the robot is answering."
+            : a.code === "PERIPHERAL_BUSY" ? (welcoming() ? robotSays(a) : "Not sent: the robot is answering.")
             : a.code === "BAD_FILE" ? "Not sent: the robot doesn't have one of the attached files any more. Remove it and attach it again."
             : `Not sent: ${a.message || a.code}`;
     }
@@ -541,7 +551,7 @@ function stopAnswer() {
 }
 $("#composer").addEventListener("submit", (e) => {
     e.preventDefault();
-    if (answering()) stopAnswer();
+    if (inTurn()) stopAnswer();
     else sendChat();
 });
 $("#chatInput").addEventListener("keydown", (e) => {
@@ -573,7 +583,7 @@ async function startListening() {
 // reasons share its error code, so chat.status says which it is.
 async function listenError(a) {
     if (!a) return "Not listening: the connection to the robot closed.";
-    if (a.code === "PERIPHERAL_BUSY") return "Not listening: the robot is answering.";
+    if (a.code === "PERIPHERAL_BUSY") return welcoming() ? robotSays(a) : "Not listening: the robot is answering.";
     if (a.code === "PERIPHERAL_UNAVAILABLE") {
         const st = await send("chat.status", {}, { quiet: true });
         if (st?.result?.voice?.stt?.ready === false) return STT_DOWN;
@@ -633,9 +643,10 @@ async function resetPrompt(el) {
 
 Object.assign(ACTIONS, {
     chatSide: { run: (arg) => setChatSide(arg === "close" ? false : !chatSideOpen()) },
-    openChat: { run: (id) => { closeChatDrawer(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
+    // In the welcome, questions go only into its own chat: the console that started it greys the rest (S8-45)
+    openChat: { off: (id) => isStarter() && id !== S.startedRun.chatId && WELCOME_CHATS, run: (id) => { closeChatDrawer(); if (id !== S.chat.openId) showChat(id); else renderChat({ bottom: true }); } },
     // "+" stays in this console until the first question makes the chat on the robot (C8, S3-06)
-    newChat: { verb: "chat.send", run: () => { closeChatDrawer(); showChat(null); $("#chatInput").focus(); } },
+    newChat: { verb: "chat.send", off: () => isStarter() && WELCOME_CHATS, run: () => { closeChatDrawer(); showChat(null); $("#chatInput").focus(); } },
     deleteChat: {
         verb: "chat.delete",
         run: (id) => {

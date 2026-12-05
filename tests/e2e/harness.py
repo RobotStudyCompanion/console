@@ -12,6 +12,7 @@ CTL_DIR is how the test talks to it:
                 for as long as it is open) or "question" (a voice from 0.6 to 1.6 s, then quiet)
   waiting.json  the waiting routine's times for its next run ({"first_s": [4, 4], "gap_s": ..., "excited_s": ...,
                 "rainbow_s": ...}), and "actions": which it plays, in order. Without it: the host's own times and shuffle
+  welcome.json  the welcome's times for its next run ({"first_question_s": 180, "smile_s": 120, ...})
   power         "allow" (default), "refuse" (power status says no), or "fail" (the request is scheduled,
                 then the system refuses it after all). The machine's own power is never touched: the fake
                 backend's FakePower only logs.
@@ -165,6 +166,20 @@ async def play(self, run):
 
 
 waiting.Waiting.play = play
+
+# ---- The welcome's times (step 8) ----
+from rsc_host.routines import onboarding  # noqa: E402
+
+orig_welcome = onboarding.Onboarding.play
+
+
+async def play_welcome(self, run):
+    for k, v in json.loads(ctl_file("welcome.json") or "{}").items():
+        setattr(self, k, tuple(v) if isinstance(v, list) else v)
+    await orig_welcome(self, run)
+
+
+onboarding.Onboarding.play = play_welcome
 
 
 # ---- Lines from the screen ----

@@ -23,8 +23,10 @@ function robotState(host = "", port = 8765) {
         mic: Object.assign(clone(DEFAULTS.mic), { boostL: 2, boostR: 2, capture: 28, missing: new Set() }),
         // heldUs: the pulse the robot last accepted, for when a change is refused
         cal: { side: "left", holding: false, us: 1500, heldUs: 1500, stored: { left: null, right: null } },
-        // The routine the robot is running (js/routine.js), null for none
+        // The routine the robot is running (js/routine.js), null for none; and the welcome this console started
+        // (js/welcome.js)
         routine: null,
+        startedRun: null,
         chat: chatState(),
         // The robot's settings (settings.get). draft is the system prompt as typed here, saved only with Save.
         // hasSpeakTyped: the robot has the "speak typed answers" setting (a host with voice, step 6).

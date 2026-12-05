@@ -2,27 +2,38 @@
 // reading the robot again when it ends.
 "use strict";
 
-// S.routine is null, or {runId, name, locks}. `locks` are the verbs the robot refuses until the routine ends (S7-09);
+// S.routine is null, or {runId, name, locks, step, of}; step and of only in the welcome (js/welcome.js). `locks` are the verbs the robot refuses until the routine ends (S7-09);
 // routine.started names them, so the console greys out exactly those (S7-12).
 const ROUTINE_WHY = "The robot is thinking. Its controls are locked until it answers.";
 // Why something that sends one of these verbs can't be used now, or "" when it can
-const lockedBy = (...verbs) => (S.routine && verbs.some((v) => S.routine.locks.has(v)) ? ROUTINE_WHY : "");
-const routineLine = () => (S.routine ? `<p>${ROUTINE_WHY} Stop all still works.</p>` : "");
+const routineWhy = () => (!welcoming() ? ROUTINE_WHY : inSmileStep() ? SMILE_WHY : WELCOME_WHY);
+const lockedBy = (...verbs) => (S.routine && verbs.some((v) => S.routine.locks.has(v)) ? routineWhy() : "");
+const routineLine = () => (S.routine ? `<p>${routineWhy()}${welcoming() ? "" : " Stop all still works."}</p>` : "");
 
 let routineEvents = 0;
 function setRoutine(d) {
-    S.routine = { runId: d.run_id, name: d.routine, locks: new Set(d.locks || []) };
+    const step = S.routine?.step || 0;
+    S.routine = { runId: d.run_id, name: d.routine, locks: new Set(d.locks || []), step: d.step || 0, of: d.of || 0 };
+    if (welcoming()) closeWelcome();
     render();
+    if (S.routine.step !== step) welcomeStep(S.routine.step);
 }
 function routineStarted(d) {
     routineEvents++;
     setRoutine(d);
 }
+// The welcome's next step, with what is locked in it
+function routineStep(d) {
+    routineEvents++;
+    setRoutine(d);
+}
 function routineDone() {
+    const runId = S.routine?.runId;
     routineEvents++;
     S.routine = null;
     render();
     rereadParts();
+    welcomeOver(runId);
 }
 // For a console that connects mid-wait, or that missed some events. An event that came while asking is newer than
 // the reply.

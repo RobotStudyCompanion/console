@@ -102,6 +102,7 @@ function render() {
         b.disabled = why != null;
         setTip(b, why);
     }
+    renderWelcome();
     $$("[data-mood]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mood === shownMood())));
 }
 
@@ -160,7 +161,8 @@ document.addEventListener("toggle", (e) => {
 
 // ---- The console's buttons ----
 // The robot refuses the sound test while it listens, works out what was said or speaks (V9)
-const selftestBusy = () => (answering() ? "The test can't run while the robot is listening or answering. Try again when it's done."
+const selftestBusy = () => (S.chat.state === "welcome" ? "The test can't run while the robot is welcoming a new user. Try again when it's done."
+    : answering() ? "The test can't run while the robot is listening or answering. Try again when it's done."
     : "The test can't run: the speaker or microphone is in use.");
 Object.assign(ACTIONS, {
     sel: { run: (arg) => selectPart(arg) },
